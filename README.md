@@ -1,2 +1,2 @@
 # omniutils
-A business-oriented Python foundation library with reusable enums, singletons, decorators, and client utilities.
+Typed Python utilities (enums, singletons, decorators, profiler) with resilient sync/async clients for HTTP, Redis, SQL and RabbitMQ.
