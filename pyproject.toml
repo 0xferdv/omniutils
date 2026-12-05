@@ -1,7 +1,7 @@
 [project]
 name = "omniutils-core"
 version = "0.1.0"
-description = "Omniutils Core provides reusable modules for enums, singletons, decorators, caching, scheduling, configuration, file writes, observability, and client connections. The core package uses only the Python standard library."
+description = "omniutils provides reusable modules for enums, singletons, decorators, caching, scheduling, configuration, file writes, observability, and client connections. The core package uses only the Python standard library. HTTP, Redis, RabbitMQ, MySQL, PostgreSQL, and SQLite drivers are optional extras."
 readme = "README.md"
 requires-python = ">=3.12"
 authors = [
