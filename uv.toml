@@ -1,0 +1,23 @@
+# uv.toml 存在时 pyproject.toml 的 [tool.uv] 会被整体忽略, 项目级 uv 设置统一放在本文件.
+# 包名 / 依赖 / 构建后端由 pyproject.toml 的 [project] 与 [build-system] 定义.
+compile-bytecode = true
+
+# 缓存目录不写绝对路径: 使用 uv 默认位置.
+# 需要放到其它盘或用共享缓存时, 设置环境变量 UV_CACHE_DIR, 不要把本机目录结构写进仓库.
+link-mode = "copy"
+index-strategy = "unsafe-best-match"
+
+# 从 GitHub 下载独立的 Python 构建, 不依赖系统 Python.
+python-install-mirror = "https://github.com/astral-sh/python-build-standalone/releases/download"
+
+# 主源用阿里云: 部分网络环境下清华源返回 403, 阿里云 / 腾讯云 / pypi.org 正常.
+# 清华源保留为后备; 换网络环境时可调整顺序或删除.
+[[index]]
+url = "https://mirrors.aliyun.com/pypi/simple"
+default = true
+
+[[index]]
+url = "https://mirrors.cloud.tencent.com/pypi/simple"
+
+[[index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"

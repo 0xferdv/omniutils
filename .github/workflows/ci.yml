@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  schedule:
+    # UTC 19:00，即北京时间次日 03:00；夜间跑真实服务集成测试.
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint & type check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # setup-uv 默认在检测到 uv.lock 时自动启用缓存.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Ruff
+        run: uv run ruff check .
+
+      - name: Mypy
+        run: uv run mypy
+
+      - name: Build package
+        run: uv build
+
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Sync dependencies
+        run: uv sync --locked --python ${{ matrix.python-version }}
+
+      - name: Pytest
+        # 覆盖率只统计 omniutils 包; 当前本机约 78%, 门槛留余量.
+        run: uv run pytest --cov --cov-report=term-missing --cov-fail-under=60
+
+      - name: Per-module coverage
+        # 分层包分别设门槛，防止某个模块被整体覆盖率掩盖.
+        run: |
+          uv run coverage report --include="src/omniutils/utils/*" --fail-under=80
+          uv run coverage report --include="src/omniutils/infra/*" --fail-under=90
+          uv run coverage report --include="src/omniutils/client/*" --fail-under=60
+          uv run coverage report --include="src/omniutils/profiler/*" --fail-under=65
+          uv run coverage report --include="src/omniutils/singleton.py" --fail-under=60
+          uv run coverage report --include="src/omniutils/wraps/*" --fail-under=60
+          uv run coverage report --include="src/omniutils/cache/*" --fail-under=80
+          uv run coverage report --include="src/omniutils/scheduler/*" --fail-under=80
+          uv run coverage report --include="src/omniutils/metrics.py" --fail-under=80
+          uv run coverage report --include="src/omniutils/config.py" --fail-under=80
+          uv run coverage report --include="src/omniutils/files.py" --fail-under=80
+          uv run coverage report --include="src/omniutils/testing/*" --fail-under=80
+
+  docker:
+    name: Integration (docker compose)
+    # 需要真实服务，只在推送主干、定时任务与手动触发时运行，避免拖慢 PR.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule' ||
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Start services
+        run: docker compose up -d --wait
+
+      - name: Pytest (docker)
+        env:
+          OMNIUTILS_VERIFY_DOCKER: "1"
+        run: uv run pytest tests/integration
+
+      - name: Stop services
+        if: always()
+        run: docker compose down -v
