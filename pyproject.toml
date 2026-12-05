@@ -1,7 +1,7 @@
 [project]
-name = "omniutils"
+name = "omniutils-core"
 version = "0.1.0"
-description = "面向业务场景的 Python 通用基础库: 枚举/单例/装饰器/缓存/调度/可观测性与客户端"
+description = "Omniutils Core provides reusable modules for enums, singletons, decorators, caching, scheduling, configuration, file writes, observability, and client connections. The core package uses only the Python standard library."
 readme = "README.md"
 requires-python = ">=3.12"
 authors = [

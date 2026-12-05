@@ -45,18 +45,18 @@ CI 在 Python 3.12、3.13 和 3.14 上运行。
 ### 安装
 
 ```bash
-uv add omniutils
+uv add omniutils-core
 
 # Optional integrations
-uv add "omniutils[http]"
-uv add "omniutils[redis]"
-uv add "omniutils[mysql]"
-uv add "omniutils[postgres]"
-uv add "omniutils[sqlite]"
-uv add "omniutils[rabbitmq]"
+uv add "omniutils-core[http]"
+uv add "omniutils-core[redis]"
+uv add "omniutils-core[mysql]"
+uv add "omniutils-core[postgres]"
+uv add "omniutils-core[sqlite]"
+uv add "omniutils-core[rabbitmq]"
 
 # All client drivers
-uv add "omniutils[client]"
+uv add "omniutils-core[client]"
 ```
 
 本地开发时，`uv sync` 会安装开发依赖组。
@@ -89,7 +89,7 @@ assert Env.PROD.label == "Production environment"
 ### HTTP 客户端
 
 ```bash
-uv add "omniutils[http]"
+uv add "omniutils-core[http]"
 ```
 
 ```python
