@@ -343,6 +343,9 @@ finally:
 | SQLite | `?` | aiosqlite |
 
 - Queries are parameterized; the library does not concatenate SQL.
+- Mapping results (`as_dict=True`, the default) reject duplicate column names with
+  `ClientOperationError` and must be aliased (`SELECT a.id AS a_id, b.id AS b_id`); tuple
+  results keep positional semantics and accept them.
 - Pool exhaustion raises `ClientPoolExhaustedError`. Async MySQL uses `connect_timeout` while
   establishing a connection and `pool_timeout` while waiting for a free slot.
 - SQLite `file:` memory URIs must include `cache=shared` for multi-connection pools. Private
@@ -384,6 +387,9 @@ rmq.publish(b"payload", routing_key="jobs")
 ```
 
 - The sync client keeps one connection and channel per thread because pika is not thread-safe.
+  A connection belongs to the thread that created it: release it with `with rmq.connection():`
+  or `close_current()` before the thread exits. Connections left by exited threads are swept
+  when the next connection is registered or by `close()`; there is no background reaper thread.
 - Publishing uses publisher confirms. With `mandatory=True`, an unroutable message is an error.
 - Async connect, channel setup, declarations, publish confirms, and consumer registration are
   bounded by `connection_timeout`.
@@ -454,10 +460,12 @@ value = cache.get_or_load("user:1", lambda key: load_user_bytes(key))
 ```
 
 - Reads check L1, then L2, then the loader. L2 hits populate L1.
-- Concurrent loads for one key share a single flight. `max_inflight` bounds total loads and
-  `load_timeout` bounds waiting.
-- `invalidate()` advances a generation counter. Results that cross an invalidation may be returned
-  to the current caller but are not written back to either cache tier.
+- Concurrent loads for one key share a single flight. `max_inflight` bounds registered loads and
+  `load_timeout` bounds waiting; a load that overruns the wait budget is abandoned (slot released,
+  result not cached) but is not interrupted.
+- `invalidate()` is per key: it flushes that key in both tiers and prevents reads started before
+  the flush from being written back. Other keys are unaffected. Reads concurrent with a flush may
+  still return the pre-flush value.
 - Remote failures fall back by default and increment a counter. Set `on_remote_error="raise"` to
   propagate them.
 - `None` is not cached unless `cache_none=True`.

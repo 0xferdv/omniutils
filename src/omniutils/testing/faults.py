@@ -10,17 +10,19 @@
 避免多个测试共享同一个异常实例导致 traceback 串味.
 `no_sleep_policy()` 构造等待为 0 的 `RetryPolicy`；
 `RetryHarness` 允许注入 sleep，测试重试分支时既不真实等待，也能对账每次等待.
-本模块不访问网络、Redis 或任何真实 I/O，只依赖标准库与
-`omniutils.client.resilience` 的纯数据/控制结构.
+本模块不访问网络、Redis 或任何真实 I/O；对 `omniutils.client` 的依赖延迟到
+具体函数调用时导入，`import omniutils.testing` 本身不会拉起整个客户端栈或注册
+fork 钩子.
 """
 
 from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-from omniutils.client.errors import ClientPoolExhaustedError
-from omniutils.client.resilience import DEFAULT_RETRY_ON, RetryPolicy
+if TYPE_CHECKING:
+    from omniutils.client.resilience import RetryPolicy
 
 
 # 默认 sleep 实现：只丢弃等待时间，不真实阻塞.
@@ -149,6 +151,8 @@ def no_sleep_policy(
     设计逻辑：现有 `retry_sync()` / `retry_async()` 内部直接等待，
     测试通过零延迟策略让 `time.sleep(0)` 立即返回，无需替换全局时钟.
     """
+    from omniutils.client.resilience import RetryPolicy
+
     return RetryPolicy(
         attempts=attempts,
         base_delay=0.0,
@@ -181,6 +185,8 @@ class RetryHarness:
         *,
         sleep: Callable[[float], None] | None = None,
     ) -> None:
+        from omniutils.client.resilience import RetryPolicy
+
         if not isinstance(policy, RetryPolicy):
             raise TypeError(f"policy must be RetryPolicy; got {type(policy).__name__}")
         self._policy = policy
@@ -209,14 +215,14 @@ class RetryHarness:
         self,
         func: Callable[[], T],
         *,
-        retry_on: tuple[type[BaseException], ...] = DEFAULT_RETRY_ON,
+        retry_on: tuple[type[BaseException], ...] | None = None,
     ) -> T:
         """执行 `func`，命中可重试异常时按策略等待并重试.
 
         Args:
             func (Callable[[], T]): 零参可调用对象.
-            retry_on (tuple[type[BaseException], ...], optional):
-                允许重试的异常类型，默认与客户端一致（连接与超时）.
+            retry_on (tuple[type[BaseException], ...] | None, optional):
+                允许重试的异常类型；`None` 使用与客户端一致的默认值（连接与超时）.
 
         Returns:
             T: `func()` 的返回值.
@@ -230,6 +236,11 @@ class RetryHarness:
         与 `retry_sync()` 一样，`ClientPoolExhaustedError` 表示本地池压力，
         即使它属于 `retry_on` 的子类也不会重试，避免测试与生产行为分叉.
         """
+        from omniutils.client.errors import ClientPoolExhaustedError
+        from omniutils.client.resilience import DEFAULT_RETRY_ON
+
+        if retry_on is None:
+            retry_on = DEFAULT_RETRY_ON
         attempt = 0
         while True:
             attempt += 1

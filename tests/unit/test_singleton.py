@@ -6,6 +6,7 @@ import asyncio
 import copy
 import logging
 import pickle
+import threading
 
 import pytest
 
@@ -69,6 +70,85 @@ def test_reset_and_clear() -> None:
     assert Service.get_instance() is None
 
 
+def test_concurrent_shutdown_all_closes_each_instance_once() -> None:
+    """并发 shutdown_all 对同一实例只能调用一次 close."""
+    release = threading.Event()
+    started = threading.Event()
+
+    class Service(metaclass=SingletonMeta):
+        closes = 0
+
+        def close(self) -> None:
+            type(self).closes += 1
+            started.set()
+            assert release.wait(2.0)
+
+    Service()
+    first = threading.Thread(target=SingletonMeta.shutdown_all)
+    first.start()
+    assert started.wait(2.0)
+
+    second_result: list[list[type]] = []
+    second = threading.Thread(target=lambda: second_result.append(SingletonMeta.shutdown_all()))
+    second.start()
+    second.join(timeout=2.0)
+    # 第二个调用必须立即跳过已被认领的实例, 而不是阻塞在同一 close 上.
+    blocked = second.is_alive()
+    release.set()
+    first.join(timeout=2.0)
+    second.join(timeout=2.0)
+
+    assert not blocked
+    assert Service.closes == 1
+    assert second_result == [[]]
+
+
+def test_shutdown_all_closes_in_reverse_creation_order() -> None:
+    """shutdown_all 先关闭后创建的依赖方，再关闭构造期创建的依赖."""
+    order: list[str] = []
+
+    class Database(metaclass=SingletonMeta):
+        def close(self) -> None:
+            order.append("db")
+
+    class Repository(metaclass=SingletonMeta):
+        def __init__(self) -> None:
+            self.db = Database()
+
+        def close(self) -> None:
+            order.append("repo")
+
+    Repository()
+    SingletonMeta.shutdown_all()
+    assert order == ["repo", "db"]
+    assert Repository.has_instance() is False
+    assert Database.has_instance() is False
+
+
+def test_shutdown_all_continues_after_close_failure() -> None:
+    """单个 close 抛异常不阻断其余实例，抛错的实例仍被清出槽位."""
+    order: list[str] = []
+
+    class Broken(metaclass=SingletonMeta):
+        def close(self) -> None:
+            order.append("broken")
+            raise RuntimeError("close failed")
+
+    class Healthy(metaclass=SingletonMeta):
+        def close(self) -> None:
+            order.append("healthy")
+
+    Broken()
+    Healthy()
+    closed = SingletonMeta.shutdown_all()
+    # 逆创建序先关 Healthy，再关 Broken；后者失败不影响前者.
+    assert order == ["healthy", "broken"]
+    assert Broken not in closed
+    assert Healthy in closed
+    assert Broken.has_instance() is False
+    assert Healthy.has_instance() is False
+
+
 def test_construction_failure_can_retry() -> None:
     """__init__ 抛异常时槽位不写入, 下一次可重试."""
     Retryable.clear_all()
@@ -107,6 +187,16 @@ def test_async_init_single_flight() -> None:
     assert AsyncService.has_instance()
     # 已初始化完成后, Cls() 不再创建, 直接取回既有实例.
     assert AsyncService() is results[0]
+
+
+def test_reset_instance_rejects_async_initialized_class_without_side_effects() -> None:
+    """对 __ainit__ 单例调用 reset_instance 必须在改动状态前失败."""
+    AsyncService.clear_all()
+    AsyncService.inits = 0
+    instance = asyncio.run(AsyncService.aget())
+    with pytest.raises(SingletonError):
+        AsyncService.reset_instance()
+    assert AsyncService.get_instance() is instance
 
 
 def test_ignored_args_log_does_not_leak_secrets(caplog: pytest.LogCaptureFixture) -> None:
@@ -224,6 +314,38 @@ def test_async_cancelled_init_closes_partial_instance() -> None:
     asyncio.run(run())
     assert len(closed) == 1
     assert not Service.has_instance()
+
+
+def test_shutdown_all_invalidates_in_flight_async_initialization() -> None:
+    """shutdown_all 与在途 aget 并发：初始化被作废，实例不会在 shutdown 之后发布."""
+    closed: list[object] = []
+    entered = asyncio.Event()
+    allow = asyncio.Event()
+
+    class Service(metaclass=SingletonMeta):
+        async def __ainit__(self) -> None:
+            entered.set()
+            await allow.wait()
+
+        def close(self) -> None:
+            closed.append(self)
+
+    async def run() -> None:
+        task = asyncio.create_task(Service.aget())
+        await entered.wait()
+        # 实例尚未发布，快照看不到它；初始化必须被作废.
+        assert Service not in SingletonMeta.shutdown_all()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not Service.has_instance()
+        assert len(closed) == 1
+        # 槽位已恢复可创建：shutdown 之后再次 aget 应成功并发布新实例.
+        allow.set()
+        instance = await Service.aget()
+        assert Service.get_instance() is instance
+        Service.clear_all()
+
+    asyncio.run(run())
 
 
 def test_cancelling_one_aget_waiter_does_not_cancel_shared_init() -> None:

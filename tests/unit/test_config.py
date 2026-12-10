@@ -108,6 +108,21 @@ def test_truthy_environment_tokens(raw: str) -> None:
     assert config.debug is True
 
 
+def test_invalid_float_environment_value_is_a_config_error() -> None:
+    """float 环境变量无法解析时抛 ConfigError，而不是 UnboundLocalError."""
+    with pytest.raises(ConfigError):
+        SampleConfig.load_config(env_prefix="CFG_", environ={"CFG_RATIO": "abc"})
+
+
+def test_toml_float_overflow_is_a_config_error(tmp_path: Path) -> None:
+    """超出 float 范围的 TOML 整数按类型转换失败处理，不向调用方漏 OverflowError."""
+    path = tmp_path / "config.toml"
+    path.write_text(f"ratio = {10**400}\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError):
+        SampleConfig.load_config(toml_path=path, environ={})
+
+
 def test_unknown_toml_key_is_rejected(tmp_path: Path) -> None:
     """TOML 未知键直接报错，帮助发现拼写错误."""
     path = tmp_path / "config.toml"

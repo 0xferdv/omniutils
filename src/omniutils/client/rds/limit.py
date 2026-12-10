@@ -58,7 +58,9 @@ local rate = tonumber(ARGV[2])
 local now = tonumber(ARGV[3])
 local cost = tonumber(ARGV[4])
 local ttl_ms = tonumber(ARGV[5])
-if tokens == nil then
+-- 令牌或时间戳任一缺失（旧格式、脏数据或并发写坏）都按全新桶初始化；
+-- 只判断 tokens 会在 ts 为 nil 时比较 number 与 nil，导致该键永久报错.
+if tokens == nil or ts == nil then
   tokens = capacity
   ts = now
 end

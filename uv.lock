@@ -704,8 +704,11 @@ wheels = [
 
 [[package]]
 name = "omniutils-core"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "." }
+dependencies = [
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
+]
 
 [package.optional-dependencies]
 client = [
@@ -781,6 +784,7 @@ requires-dist = [
     { name = "pymysql", marker = "extra == 'mysql'", specifier = ">=1.1.1" },
     { name = "redis", marker = "extra == 'client'", specifier = ">=7.1.0" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=7.1.0" },
+    { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2024.1" },
 ]
 provides-extras = ["client", "http", "mysql", "postgres", "rabbitmq", "redis", "sqlite"]
 

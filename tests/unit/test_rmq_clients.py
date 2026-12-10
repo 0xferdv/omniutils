@@ -331,6 +331,27 @@ def test_rmq_sync_ssl_parameters(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "ssl_options" in behavior["params"][0]
 
 
+def test_rmq_sync_ping_reports_closed_channel_as_unhealthy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """连接还能收事件但 channel 已关闭时, ping 必须返回 False 并重置当前连接."""
+    behavior = _new_behavior()
+    _install_fake_pika(monkeypatch, behavior)
+    client = RmqClient(_meta(queue="q"))
+    try:
+        client.start()
+        client.declare_queue()
+        connection = behavior["connections"][0]
+        connection.channels[0].is_open = False
+
+        assert client.ping() is False
+        assert connection.closed
+
+        # 下一次操作重新建连，拿到新的可用 channel.
+        assert client.declare_queue() == "q.generated"
+        assert not behavior["connections"][1].channels[0].closed
+    finally:
+        client.close()
+
+
 def test_rmq_sync_ping_failure_resets_current_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     """驱动探活异常时丢弃当前线程连接并返回 False."""
     behavior = _new_behavior()
@@ -340,6 +361,68 @@ def test_rmq_sync_ping_failure_resets_current_connection(monkeypatch: pytest.Mon
     try:
         assert client.ping() is False
         assert client.started is False
+    finally:
+        client.close()
+
+
+def test_rmq_sync_new_connection_sweeps_dead_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """线程退出而未关闭的连接，在下一次新连接登记时被清扫关闭."""
+    behavior = _new_behavior()
+    _install_fake_pika(monkeypatch, behavior)
+    client = RmqClient(_meta())
+    try:
+        client.start()
+        own_conn = behavior["connections"][0]
+
+        def first_worker() -> None:
+            client.start()
+
+        first = threading.Thread(target=first_worker)
+        first.start()
+        first.join(timeout=2.0)
+        assert not first.is_alive()
+        dead_conn = behavior["connections"][1]
+        # 没有后台回收线程：在下一次登记之前，连接保持打开（契约窗口）.
+        assert dead_conn.closed is False
+
+        def second_worker() -> None:
+            client.start()
+
+        second = threading.Thread(target=second_worker)
+        second.start()
+        second.join(timeout=2.0)
+        assert not second.is_alive()
+        # 第二个线程登记新连接时清扫第一个线程的遗留连接.
+        assert dead_conn.closed is True
+        assert own_conn.closed is False
+        assert client.started is True
+    finally:
+        client.close()
+
+
+def test_rmq_sync_connection_context_closes_only_current_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """connection() 退出时只关闭当前线程连接，不影响其它线程."""
+    behavior = _new_behavior()
+    _install_fake_pika(monkeypatch, behavior)
+    client = RmqClient(_meta())
+    try:
+        client.start()
+        own_conn = behavior["connections"][0]
+        worker_conns: list[FakeConnection] = []
+
+        def worker() -> None:
+            with client.connection():
+                worker_conns.append(behavior["connections"][-1])
+                assert worker_conns[-1].closed is False
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+        assert worker_conns
+        assert worker_conns[0].closed is True
+        assert own_conn.closed is False
+        assert client.started is True
     finally:
         client.close()
 
@@ -430,6 +513,7 @@ class FakeAioChannel:
         self.is_closed = False
         self.qos: list[int] = []
         self.declared_queues: list[str] = []
+        self.declare_calls: list[dict[str, Any]] = []
         self.declared_exchanges: list[tuple[str, Any]] = []
         self.queues: dict[str, FakeAioQueue] = {}
         self.queue_declared = asyncio.Event()
@@ -453,6 +537,15 @@ class FakeAioChannel:
             self.is_closed = True
             raise errors.pop(0)
         self.declared_queues.append(name)
+        self.declare_calls.append(
+            {
+                "name": name,
+                "durable": durable,
+                "exclusive": exclusive,
+                "auto_delete": auto_delete,
+                "arguments": arguments,
+            }
+        )
         # 服务端队列声明是幂等的，重复声明返回同一个队列对象.
         queue = self.queues.get(name) or FakeAioQueue(name, self.behavior)
         self.queues[name] = queue
@@ -593,6 +686,77 @@ async def test_rmq_async_lifecycle_with_fake_driver(monkeypatch: pytest.MonkeyPa
     assert queue.cancelled
 
 
+async def test_rmq_async_consume_cancel_while_registering_rolls_back_broker_consumer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """等待注册锁时被取消：broker 侧消费者必须撤销，不能变成 aclose 管不到的孤儿."""
+    behavior = _new_aio_behavior()
+    _install_fake_aio_pika(monkeypatch, behavior)
+    client = RmqAsyncClient(_meta(queue="q"))
+    await client.start()
+    connection = behavior["connections"][0]
+    channel = connection.channels[0]
+    await client._lock.acquire()
+    try:
+        task = asyncio.create_task(client.consume(handler=lambda message: None))
+        await asyncio.wait_for(channel.queue_declared.wait(), timeout=2.0)
+        queue = channel.queues["q"]
+        await asyncio.wait_for(queue.consume_started.wait(), timeout=2.0)
+        assert queue.active is True
+        # 让 consume() 走到“broker 已注册、本地等锁”的窗口，再取消.
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert queue.active is False
+        assert queue.cancelled == [queue.consumer_tags[0]]
+    finally:
+        client._lock.release()
+        await client.aclose()
+
+
+async def test_rmq_async_consume_rpc_is_bounded_by_connection_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """broker 吞掉消费者注册 RPC 时，consume() 必须按 connection_timeout 超时返回."""
+    behavior = _new_aio_behavior()
+    behavior["consume_hang"] = True
+    _install_fake_aio_pika(monkeypatch, behavior)
+    client = RmqAsyncClient(_meta(queue="q", connection_timeout=0.05))
+    try:
+        await client.start()
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(ClientTimeoutError):
+            await asyncio.wait_for(client.consume(handler=lambda message: None), timeout=2.0)
+        assert loop.time() - started < 2.0
+    finally:
+        await client.aclose()
+
+
+async def test_rmq_async_aclose_is_bounded_when_driver_close_hangs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """驱动关闭卡死时 aclose() 不得无限等待."""
+    behavior = _new_aio_behavior()
+    _install_fake_aio_pika(monkeypatch, behavior)
+    monkeypatch.setattr("omniutils.client.rmq.aio._CLOSE_TIMEOUT", 0.05)
+    client = RmqAsyncClient(_meta(queue="q"))
+    await client.start()
+    connection = behavior["connections"][0]
+    channel = connection.channels[0]
+
+    async def hanging_close() -> None:
+        await asyncio.Event().wait()
+
+    channel.close = hanging_close
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await asyncio.wait_for(client.aclose(), timeout=2.0)
+    assert loop.time() - started < 2.0
+    assert client.closed is True
+
+
 async def test_rmq_async_restores_consumers_after_channel_rebuild(monkeypatch: pytest.MonkeyPatch) -> None:
     """channel 失效后重建，并在新 channel 上恢复已注册消费者."""
     behavior = _new_aio_behavior()
@@ -673,6 +837,95 @@ async def test_rmq_async_ping_failure_and_closed_state(monkeypatch: pytest.Monke
     await client.aclose()
     with pytest.raises(ClientStateError):
         await client.start()
+
+
+async def test_rmq_async_ping_reports_closed_channel_as_unhealthy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """连接 ready 但 channel 已关闭时, ping 必须返回 False 并在下次操作重建 channel."""
+    behavior = _new_aio_behavior()
+    _install_fake_aio_pika(monkeypatch, behavior)
+    client = RmqAsyncClient(_meta(queue="q"))
+    try:
+        await client.start()
+        await client.declare_queue()
+        connection = behavior["connections"][0]
+        channel = connection.channels[0]
+        channel.is_closed = True
+
+        assert await client.ping() is False
+        assert client._channel is None
+
+        await client.declare_queue()
+        assert client._channel is not None
+        assert client._channel is not channel
+        assert not client._channel.is_closed
+    finally:
+        await client.aclose()
+
+
+async def test_rmq_async_consume_redeclares_queue_with_registered_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """auto_declare 重建时必须复用注册时的队列参数, 退回默认值会 406 并中断消费."""
+    behavior = _new_aio_behavior()
+    _install_fake_aio_pika(monkeypatch, behavior)
+    client = RmqAsyncClient(_meta(queue="q", durable=True))
+    try:
+        await client.consume(
+            handler=lambda message: None,
+            durable=False,
+            exclusive=True,
+            auto_delete=True,
+            arguments={"x-message-ttl": 5000},
+        )
+        channel = behavior["connections"][0].channels[0]
+        expected = {
+            "name": "q",
+            "durable": False,
+            "exclusive": True,
+            "auto_delete": True,
+            "arguments": {"x-message-ttl": 5000},
+        }
+        assert channel.declare_calls[-1] == expected
+
+        # channel 被 broker 关闭后重建：恢复消费者时的重声明必须使用同一组参数.
+        channel.is_closed = True
+        await client.declare_queue()
+        rebuilt = behavior["connections"][0].channels[-1]
+        assert rebuilt is not channel
+        assert rebuilt.declare_calls[0] == expected
+    finally:
+        await client.aclose()
+
+
+async def test_rmq_async_consumer_recovers_after_channel_closed_by_broker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """纯消费者在 channel 被 broker 关闭后由看护任务重建, 不能永久停摆."""
+    behavior = _new_aio_behavior()
+    _install_fake_aio_pika(monkeypatch, behavior)
+    monkeypatch.setattr("omniutils.client.rmq.aio._WATCHDOG_INTERVAL", 0.01)
+    client = RmqAsyncClient(_meta(queue="q"))
+    try:
+        await client.start()
+        await client.consume(handler=lambda message: None)
+        connection = behavior["connections"][0]
+        channel = connection.channels[0]
+        channel.is_closed = True
+
+        async with asyncio.timeout(2.0):
+            while True:
+                channels = connection.channels
+                queue = channels[1].queues.get("q") if len(channels) >= 2 else None
+                if queue is not None and queue.consumer_tags:
+                    break
+                await asyncio.sleep(0.005)
+
+        rebuilt = connection.channels[1]
+        assert rebuilt.queues["q"].consumer_tags
+        assert client._channel is rebuilt
+    finally:
+        await client.aclose()
+    assert client._watchdog is None
 
 
 async def test_rmq_async_consume_registration_on_closed_channel_retries(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -758,6 +1011,8 @@ async def test_rmq_async_operation_timeout_is_bounded_when_driver_swallows_cance
                 client.publish(b"payload", exchange="", routing_key="q", retry=False),
                 timeout=0.5,
             )
+        # 超时后驱动可能仍在后台执行：channel 状态不可信，必须丢弃并由下次操作重建.
+        assert client._channel is None
     finally:
         await client.aclose()
 
@@ -864,6 +1119,135 @@ async def test_rmq_async_cancelled_sync_handler_waits_for_thread_before_ack(
     assert message.acked is True
     assert message.nacked is None
     await client.aclose()
+
+
+async def test_rmq_async_aclose_drains_deferred_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """aclose() 在关闭 channel 前等待延迟结算，消息不会被搁置成未确认."""
+    behavior = _new_aio_behavior()
+    _install_fake_aio_pika(monkeypatch, behavior)
+    client = RmqAsyncClient(_meta(queue="q"))
+    await client.start()
+    started = threading.Event()
+    release = threading.Event()
+
+    def handler(message: Any) -> None:
+        started.set()
+        release.wait(2)
+
+    await client.consume(handler=handler)
+    channel = behavior["connections"][0].channels[0]
+    message = FakeAioMessage(delivery_tag=9)
+    task = asyncio.create_task(channel.queues["q"].callbacks[0](message))
+    assert await asyncio.to_thread(started.wait, 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert client._background, "取消后必须登记延迟结算任务"
+
+    close_task = asyncio.create_task(client.aclose())
+    await asyncio.sleep(0.05)
+    # 同步线程未结束时 aclose 必须继续等待，不能先关掉 channel 让结算失败.
+    assert not close_task.done()
+    release.set()
+    await asyncio.wait_for(close_task, timeout=2.0)
+    assert message.acked is True
+    assert message.nacked is None
+    assert not client._background
+
+
+async def test_rmq_async_channel_rebuild_cancelled_mid_restore_discards_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """恢复消费者途中被取消：部分恢复的 channel 不能留在引用里，后续必须整体重建."""
+    behavior = _new_aio_behavior()
+    _install_fake_aio_pika(monkeypatch, behavior)
+    client = RmqAsyncClient(_meta(queue="q"))
+    try:
+        await client.start()
+        connection = behavior["connections"][0]
+        old_channel = connection.channels[0]
+        await client.consume(handler=lambda message: None)
+        await client.consume(handler=lambda message: None)
+        old_channel.is_closed = True
+
+        # 让第二个消费者在新 channel 上的恢复挂起，再取消整个重建.
+        second_restore_started = asyncio.Event()
+        original_consume = FakeAioQueue.consume
+        restore_calls = 0
+
+        async def hanging_consume(
+            self: FakeAioQueue,
+            callback: Any,
+            no_ack: bool = False,
+            consumer_tag: str | None = None,
+        ) -> str:
+            nonlocal restore_calls
+            restore_calls += 1
+            if restore_calls == 2:
+                second_restore_started.set()
+                await asyncio.Event().wait()
+            return await original_consume(self, callback, no_ack=no_ack, consumer_tag=consumer_tag)
+
+        monkeypatch.setattr(FakeAioQueue, "consume", hanging_consume)
+        rebuild = asyncio.create_task(client.declare_queue())
+        await asyncio.wait_for(second_restore_started.wait(), timeout=2.0)
+        rebuild.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await rebuild
+
+        rebuilt = connection.channels[1]
+        # 部分恢复的 channel 必须被丢弃并关闭，而不是留下来冒充可用 channel.
+        assert rebuilt.is_closed is True
+        assert client._channel is None
+
+        monkeypatch.setattr(FakeAioQueue, "consume", original_consume)
+        assert await client.declare_queue() == "q"
+        restored = connection.channels[2].queues["q"]
+        assert restored.active is True
+        assert len(restored.callbacks) == 2
+    finally:
+        await client.aclose()
+
+
+async def test_rmq_async_close_timeout_keeps_running_sync_handler_unacked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """aclose 超时取消 to_thread 任务时线程仍在跑：消息保持未确认，不能立即重投."""
+    behavior = _new_aio_behavior()
+    _install_fake_aio_pika(monkeypatch, behavior)
+    monkeypatch.setattr("omniutils.client.rmq.aio._CLOSE_TIMEOUT", 0.05)
+    client = RmqAsyncClient(_meta(queue="q"))
+    await client.start()
+    started = threading.Event()
+    release = threading.Event()
+
+    def handler(message: Any) -> None:
+        started.set()
+        release.wait(5)
+
+    try:
+        await client.consume(handler=handler)
+        channel = behavior["connections"][0].channels[0]
+        message = FakeAioMessage(delivery_tag=10)
+        task = asyncio.create_task(channel.queues["q"].callbacks[0](message))
+        assert await asyncio.to_thread(started.wait, 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert message.nacked is None
+
+        await asyncio.wait_for(client.aclose(), timeout=2.0)
+        await asyncio.sleep(0.05)
+        # 线程仍在执行、结果未知：既不能 nack(requeue=True)，也不能伪造 ack.
+        assert message.nacked is None
+        assert message.acked is False
+    finally:
+        release.set()
+        await asyncio.wait_for(client.aclose(), timeout=2.0)
+        await asyncio.sleep(0.05)
+        assert message.nacked is None
 
 
 async def test_rmq_async_rejects_control_characters_in_external_names() -> None:

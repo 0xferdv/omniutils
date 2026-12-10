@@ -89,6 +89,10 @@ def test_redis_rejects_bool_values_and_invalid_keys() -> None:
 def test_redis_pool_exhaustion_is_not_retried_nor_counted_by_circuit() -> None:
     """Redis 本地连接池满映射为池耗尽, 不重试、不计熔断失败."""
     redis = pytest.importorskip("redis")
+    raw_error = getattr(redis, "MaxConnectionsError", None)
+    if raw_error is None:
+        pytest.skip("redis-py lacks MaxConnectionsError")
+    max_connections = cast("type[Exception]", raw_error)
 
     class FakeRedis:
         def __init__(self) -> None:
@@ -96,7 +100,44 @@ def test_redis_pool_exhaustion_is_not_retried_nor_counted_by_circuit() -> None:
 
         def get(self, key: Any) -> Any:
             self.calls += 1
-            raise redis.ConnectionError("Too many connections")
+            raise max_connections("Too many connections")
+
+        def close(self) -> None:
+            pass
+
+    fake = FakeRedis()
+    meta = RdsMeta(
+        host="h",
+        port=6379,
+        db=0,
+        password="p",
+        retry=RetryPolicy(attempts=3, base_delay=0, backoff=1, jitter=0),
+    )
+    client = RdsClient(meta, client=fake)
+    try:
+        with pytest.raises(ClientPoolExhaustedError):
+            client.get("k")
+        assert fake.calls == 1
+        assert client.breaker.snapshot()["failures"] == 0
+    finally:
+        client.close()
+
+
+def test_redis_pool_exhaustion_detected_by_exception_type() -> None:
+    """池耗尽按 MaxConnectionsError 类型识别，不依赖驱动错误文案."""
+    redis = pytest.importorskip("redis")
+    raw_error = getattr(redis, "MaxConnectionsError", None)
+    if raw_error is None:
+        pytest.skip("redis-py lacks MaxConnectionsError")
+    max_connections = cast("type[Exception]", raw_error)
+
+    class FakeRedis:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get(self, key: Any) -> Any:
+            self.calls += 1
+            raise max_connections("pool limit reached")
 
         def close(self) -> None:
             pass
@@ -147,6 +188,54 @@ async def test_rmq_async_start_maps_driver_error(monkeypatch: pytest.MonkeyPatch
     try:
         with pytest.raises(ClientConnectionError):
             await client.start()
+    finally:
+        await client.aclose()
+
+
+async def test_async_redis_close_during_command_is_local_state_error_without_retry() -> None:
+    """异步在途命令与关闭重叠时与同步语义一致：不重试、不计入熔断."""
+    redis = pytest.importorskip("redis")
+
+    class AsyncClosingRedis:
+        def __init__(self) -> None:
+            self.closed = False
+            self.calls = 0
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def get(self, key: Any) -> Any:
+            self.calls += 1
+            self.entered.set()
+            await self.release.wait()
+            if self.closed:
+                raise redis.ConnectionError("client closed")
+            return b"ok"
+
+        async def aclose(self) -> None:
+            self.closed = True
+            self.release.set()
+
+    driver = AsyncClosingRedis()
+    meta = RdsMeta(
+        host="h",
+        port=6379,
+        db=0,
+        password="",
+        retry=RetryPolicy(attempts=3, base_delay=0, backoff=1, jitter=0),
+        circuit=CircuitConfig(failure_threshold=1),
+    )
+    client = RdsAsyncClient(meta, client=driver)
+    task = asyncio.create_task(client.get("k"))
+    try:
+        await asyncio.wait_for(driver.entered.wait(), timeout=2.0)
+        await client.aclose()
+        with pytest.raises(ClientStateError):
+            await task
+        assert driver.calls == 1
+        assert client.breaker.snapshot()["failures"] == 0
+        with pytest.raises(ClientStateError):
+            await client.get("k")
+        assert driver.calls == 1
     finally:
         await client.aclose()
 

@@ -149,6 +149,8 @@ class CacheStats:
             `misses` 的子集.
         fallbacks (int): 远程失败后按 `fallback` 继续的次数；按失败事件计.
         in_flight (int): 快照时刻在途的 loader 数量.
+        abandoned_loads (int): 因等待名额超时被放弃的挂死加载数；这类加载可能
+            仍在运行，但结果不再写入缓存.
 
     Attributes:
         hits (int): 命中总数.
@@ -161,6 +163,7 @@ class CacheStats:
         rejected (int): 超时拒绝次数.
         fallbacks (int): 降级继续次数.
         in_flight (int): 当前在途 loader 数量.
+        abandoned_loads (int): 已放弃的挂死加载数量.
     """
 
     hits: int
@@ -173,6 +176,7 @@ class CacheStats:
     rejected: int
     fallbacks: int
     in_flight: int
+    abandoned_loads: int = 0
 
 
 class _CachedNone:

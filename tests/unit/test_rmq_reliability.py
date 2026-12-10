@@ -635,6 +635,39 @@ def test_idempotent_handler_degrades_on_invalid_key(
     assert all("A" * 20 not in message for message in messages)
 
 
+def test_idempotent_handler_rejects_coroutine_handler() -> None:
+    """同步包装器必须拒绝协程 handler，否则执行期异常无法撤销去重标记."""
+    store = _SeenSetStore()
+
+    async def handler(message: RmqMessage) -> None:
+        raise RuntimeError("must never run")
+
+    with pytest.raises(ClientConfigError, match="AsyncIdempotentHandler"):
+        IdempotentHandler(handler, key=lambda message: "id-1", store=store, ttl=60.0)
+    assert store.calls == []
+
+
+def test_idempotent_handler_releases_marker_when_handler_returns_awaitable() -> None:
+    """handler 返回 awaitable 时无法同步执行：撤销标记并报配置错误, 不能永久占窗."""
+    store = _SeenSetStore()
+
+    async def coro(message: RmqMessage) -> None:
+        raise RuntimeError("boom")
+
+    def returns_awaitable(message: RmqMessage) -> Any:
+        return coro(message)
+
+    wrapper = IdempotentHandler(
+        returns_awaitable,
+        key=lambda message: "id-1",
+        store=store,
+        ttl=60.0,
+    )
+    with pytest.raises(ClientConfigError, match="awaitable"):
+        wrapper(_msg())
+    assert "id-1" not in store.keys
+
+
 def test_duplicate_error_does_not_echo_raw_key() -> None:
     """重复异常只带键摘要，避免 message_id / 邮箱进入消费端日志."""
     store = _SeenSetStore()
@@ -985,6 +1018,24 @@ def test_retry_topology_validates_parameters() -> None:
         RetryTopology(client, queue="q" * 256)
 
 
+def test_retry_topology_counts_amqp_names_in_utf8_bytes() -> None:
+    """队列名与头名称按 UTF-8 字节而非字符数校验.
+
+    多字节名称字符数不超限但字节数超限时，broker 会拒绝声明；
+    旧实现按字符数放过，错误要到协议层才暴露.
+    """
+    client = _FakeRmqClient()
+    # 90 个汉字 = 270 字节，字符数 90 远小于 255.
+    with pytest.raises(ClientConfigError, match="UTF-8 bytes"):
+        RetryTopology(client, queue="队" * 90)
+    # 86 个汉字 = 258 字节，字符数 86 小于 128 的字符上限.
+    with pytest.raises(ClientConfigError, match="UTF-8 bytes"):
+        RetryTopology(client, queue="q", retry_header="头" * 86)
+    # 80 个汉字 = 240 字节；加上生成的 `.retry`/`.dlq` 后缀仍在 255 字节内.
+    topology = RetryTopology(client, queue="队" * 80)
+    assert topology.queue == "队" * 80
+
+
 def test_retry_topology_rejects_invalid_headers_and_messages() -> None:
     """消息类型错误直接拒绝；畸形重试头按 0 处理，避免消费端无限热重投."""
     client = _FakeRmqClient()
@@ -1030,3 +1081,9 @@ async def test_async_retry_topology_publish_dead() -> None:
 
     assert client.publishes[0]["routing_key"] == "orders.dlq"
     assert client.publishes[0]["headers"] == {"x-retries": 7}
+
+
+async def test_async_retry_topology_counts_amqp_names_in_utf8_bytes() -> None:
+    """异步拓扑与同步拓扑共用字节校验，同步拒绝的名称异步同样拒绝."""
+    with pytest.raises(ClientConfigError, match="UTF-8 bytes"):
+        AsyncRetryTopology(_FakeAsyncRmqClient(), queue="队" * 90)

@@ -27,7 +27,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _distribution_version
+from typing import TYPE_CHECKING
 
 from omniutils.enums import BaseIntEnum, BaseStrEnum
 from omniutils.singleton import Singleton
@@ -52,6 +54,33 @@ from omniutils.wraps import (
     timeout,
     with_meta,
 )
+
+if TYPE_CHECKING:
+    # 仅供静态检查：运行期仍由 `__getattr__` 按需导入 profiler.
+    # 使用 `as` 形式满足 strict 模式的显式再导出要求，真实名字获得精确类型.
+    from omniutils.profiler import (
+        ProfileResult as ProfileResult,
+    )
+    from omniutils.profiler import (
+        ProfileSession as ProfileSession,
+    )
+    from omniutils.profiler import (
+        ProfilingError as ProfilingError,
+    )
+    from omniutils.profiler import (
+        analyze_profile as analyze_profile,
+    )
+    from omniutils.profiler import (
+        profiled as profiled,
+    )
+    from omniutils.profiler import (
+        profiling as profiling,
+    )
+
+try:
+    __version__ = _distribution_version("omniutils-core")
+except PackageNotFoundError:  # 直接从源码树导入（未安装）时退化为开发版本.
+    __version__ = "0.1.0"
 
 _EAGER_EXPORTS = (
     "BaseIntEnum",
@@ -91,17 +120,23 @@ _LAZY_PROFILER = (
 __all__ = tuple(sorted((*_EAGER_EXPORTS, *_LAZY_PROFILER)))
 
 
-def __getattr__(name: str) -> Any:
+def __getattr__(name: str) -> object:
     """按需加载 profiler 的公开名字.
 
     Args:
         name (str): 属性名.
 
     Returns:
-        Any: 对应的类或函数.
+        object: 对应的类或函数.
 
     Raises:
         AttributeError: 属性不存在.
+
+    设计逻辑：返回类型声明为 `object` 而不是 `Any`，
+    未声明的顶层属性名在 mypy 下会得到 `object`，调用拼错的属性会报错；
+    `TYPE_CHECKING` 块为真实名字提供精确类型.
+    模块级 `__getattr__` 无法让静态检查完全拒绝拼错的属性读取，
+    需要最严格检查时请直接从 `omniutils.profiler` 导入.
     """
     if name not in _LAZY_PROFILER:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

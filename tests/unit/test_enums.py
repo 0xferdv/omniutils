@@ -23,6 +23,19 @@ class Code(BaseIntEnum):
     FAIL = 1, "失败"
 
 
+class EmptyStrEnum(BaseStrEnum):
+    """测试用空串枚举：值本身是 falsy，但成员仍然有效."""
+
+    EMPTY = ""
+
+
+class AliasCode(BaseIntEnum):
+    """带别名的整数枚举：同一成员有两个名称."""
+
+    OK = 0, "成功"
+    ALIAS = 0, "成功"
+
+
 def test_str_enum_lookup_and_label() -> None:
     """名称/取值查询与标签优先级符合约定."""
     assert Status.ACTIVE.val == "active"
@@ -45,6 +58,32 @@ def test_enum_maps_and_choices() -> None:
     assert Status.to_desc_map() == Status.to_maps()
 
 
+def test_value_maps_separate_label_and_description() -> None:
+    """to_maps 按 README 契约导出 label，to_desc_map 只导出 desc."""
+    # Code 只填了 phrase：label 回退到 phrase，desc 为空.
+    assert Code.OK.label == "成功"
+    assert Code.OK.desc == ""
+    assert Code.to_maps() == {0: "成功", 1: "失败"}
+    assert Code.to_desc_map() == {0: "", 1: ""}
+
+
+def test_names_and_choices_expose_alias_names() -> None:
+    """别名名称必须可枚举，且下拉选项按名称生成而不是重复规范名."""
+    assert AliasCode.names() == ["OK", "ALIAS"]
+    assert [item["name"] for item in AliasCode.to_choices()] == ["OK", "ALIAS"]
+
+
+def test_lookup_rejects_bool_and_float_values() -> None:
+    """查询期与定义期一致：bool 与 float 不能借 True==1、1.0==1 命中成员."""
+    loose_float: Any = 1.0
+    assert Code.from_val(True) is None
+    assert Code.from_val(loose_float) is None
+    assert not Code.is_valid(True)
+    assert not Code.is_valid(loose_float)
+    assert Code.of(True) is None
+    assert Code.of(loose_float, Code.FAIL) is Code.FAIL
+
+
 def test_enum_str_format_and_validation() -> None:
     """str()/格式化返回枚举值, 校验与集合查询一致."""
     assert str(Status.ACTIVE) == "active"
@@ -55,6 +94,9 @@ def test_enum_str_format_and_validation() -> None:
     assert Code.names() == ["OK", "FAIL"]
     assert Code.from_name_to_val("FAIL") == 1
     assert Code.from_name_to_val("missing") is None
+    # 值为 falsy 的合法成员不能被当成“名称不存在”（0 与空串同样有效）.
+    assert Code.from_name_to_val("OK") == 0
+    assert EmptyStrEnum.from_name_to_val("EMPTY") == ""
 
 
 def test_int_enum_keeps_int_format_specs() -> None:

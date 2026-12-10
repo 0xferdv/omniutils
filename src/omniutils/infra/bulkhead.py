@@ -23,6 +23,8 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from threading import Condition
 
+from omniutils.infra._fork import register_fork_reset
+
 
 class BulkheadFullError(RuntimeError):
     """并发名额不足且等待策略无法继续时抛出.
@@ -134,6 +136,20 @@ class Bulkhead:
         self._accepted = 0
         self._rejected = 0
         self._timed_out = 0
+        register_fork_reset(self)
+
+    def _reset_after_fork(self) -> None:
+        """fork 后在子进程里重建条件变量并归还继承的并发名额.
+
+        Returns:
+            None: 无返回值.
+
+        设计逻辑：父进程其它线程持有的名额不会随 fork 进入子进程的等待队列，
+        继续保留计数会让子进程永久少掉这些名额；累计计数属于历史统计，保留.
+        """
+        self._condition = Condition()
+        self._active = 0
+        self._waiting = 0
 
     @contextmanager
     def acquire(self) -> Iterator[None]:

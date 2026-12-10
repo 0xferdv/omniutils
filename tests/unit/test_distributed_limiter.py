@@ -23,6 +23,7 @@ from omniutils.client.errors import (
 from omniutils.client.rds.aio import RdsAsyncClient
 from omniutils.client.rds.client import RdsClient
 from omniutils.client.rds.limit import (
+    _RATE_LIMIT_SCRIPT,
     AsyncRedisDistributedLimiter,
     DistributedLimitStats,
     RedisDistributedLimiter,
@@ -163,6 +164,11 @@ def test_protocol_is_importable() -> None:
     """协议可独立导入，Redis 实现结构上满足它."""
     limiter: DistributedLimiter = _limiter(_ScriptedSyncEval())
     assert limiter.try_acquire("k") == 0.0
+
+
+def test_rate_limit_script_recovers_from_missing_timestamp() -> None:
+    """只剩 tokens 没有 ts 的脏数据必须按新桶自愈, 不能比较 number 与 nil."""
+    assert "if tokens == nil or ts == nil then" in _RATE_LIMIT_SCRIPT
 
 
 def test_sync_limiter_passes_lua_arguments() -> None:

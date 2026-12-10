@@ -231,9 +231,10 @@ class _RdsShared:
     def _map_error(self, err: Exception, operation: str) -> ClientError:
         """把 redis-py 异常映射成稳定的 `ClientError` 子类.
 
-        设计逻辑：`ConnectionError` 文本里的 "too many connections" 表示本地
-        连接池达到上限，属于本地资源压力，必须先归类为
+        设计逻辑：本地连接池达到上限时 redis-py 抛 `MaxConnectionsError`
+        （`ConnectionError` 子类），属于本地资源压力，必须先归类为
         `ClientPoolExhaustedError`，不能按后端故障重试或计入熔断.
+        按异常类型而不是文案识别，驱动改错误消息不会把池耗尽误判成后端故障.
         其余超时与连接错误再按驱动类型映射，未知异常归为操作错误.
 
         Args:
@@ -250,9 +251,10 @@ class _RdsShared:
         if isinstance(err, redis.TimeoutError):
             return ClientTimeoutError(f"Redis {operation} timed out: {err}")
         if isinstance(err, redis.ConnectionError):
-            # redis-py 在本地连接池达到 max_connections 时抛 ConnectionError.
+            # redis-py 在本地连接池达到 max_connections 时抛 MaxConnectionsError.
             # 这是本地资源压力，不能按后端故障重试或计入熔断.
-            if "too many connections" in str(err).lower():
+            max_connections = getattr(redis, "MaxConnectionsError", None)
+            if max_connections is not None and isinstance(err, max_connections):
                 return ClientPoolExhaustedError(f"Redis {operation} connection pool exhausted: {err}")
             return ClientConnectionError(f"Redis {operation} connection failed: {err}")
         if isinstance(err, redis.RedisError):

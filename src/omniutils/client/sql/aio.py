@@ -47,9 +47,11 @@ from omniutils.client.sql.helpers import (
     _map_error,
     _release_backend,
     _require_sql,
+    _require_unique_columns,
     _rollback_backend,
     _row_to_dict,
     _row_to_tuple,
+    _rows_to_dicts,
 )
 from omniutils.client.sql.meta import SqlMeta
 
@@ -571,7 +573,7 @@ class SqlAsyncClient(AsyncClientRegistry):
         finally:
             await _async_close(cursor)
         if as_dict:
-            return [_row_to_dict(row, columns) for row in rows]
+            return _rows_to_dicts(rows, columns)
         return [_row_to_tuple(row, columns) for row in rows]
 
     async def _fetch_one_on(
@@ -589,6 +591,10 @@ class SqlAsyncClient(AsyncClientRegistry):
             columns = [item[0] for item in (cursor.description or ())]
         finally:
             await _async_close(cursor)
+        if as_dict:
+            # 字段名歧义属于查询形状问题：即使没有行也要拒绝，避免同一个查询
+            # 因为数据是否存在而在 fetch_all / fetch_one 之间表现不一致.
+            _require_unique_columns(columns)
         if row is None:
             return None
         return _row_to_dict(row, columns) if as_dict else _row_to_tuple(row, columns)
@@ -611,6 +617,8 @@ class SqlAsyncClient(AsyncClientRegistry):
             return default
         if isinstance(row, Mapping):
             if columns:
+                # 映射行按名字取值，同名列只能拿到被折叠后的最后一个值；拒绝歧义.
+                _require_unique_columns(columns)
                 return row.get(columns[0], default)
             return next(iter(row.values()), default)
         return row[0]

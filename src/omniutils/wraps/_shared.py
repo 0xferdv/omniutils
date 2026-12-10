@@ -20,6 +20,7 @@ import traceback
 from typing import Any, Final, ParamSpec, TypeVar, cast
 
 from omniutils.utils.callables import is_await_fun, is_generator_fun
+from omniutils.utils.log_safety import escape_log_text
 from omniutils.utils.protocols import LoggerLike
 from omniutils.utils.validation import require_int, require_number
 
@@ -90,8 +91,12 @@ def _format_exception(func: Any, err: BaseException) -> str:
 
     使用单个字符串参数而非 logging 的 %-惰性格式化：
     未知日志器对多参数的处理方式不确定，单参数是最兼容的调用形式.
+    异常文本与 traceback 都可能带外部输入（驱动消息、文件名）：
+    统一走 `escape_log_text`，把换行、控制字符与 Unicode 格式化字符
+    转义成可见形式，避免攻击者伪造日志行或重排显示顺序；
+    代价是 traceback 的换行变成字面量 `\\n`，以安全优先.
     """
-    return f"{_name_of(func)} failed: {err}\n{traceback.format_exc()}"
+    return escape_log_text(f"{_name_of(func)} failed: {err}\n{traceback.format_exc()}")
 
 
 def _format_elapsed(func: Any, elapsed: float) -> str:
@@ -106,8 +111,11 @@ def _format_retry(
     wait: float,
     err: BaseException,
 ) -> str:
-    """拼装重试日志."""
-    return f"{_name_of(func)} failed on attempt {attempt}/{attempts} ({err}); retrying in {wait:.3f}s"
+    """拼装重试日志.
+
+    异常文本来自外部服务，同样需要转义后再写日志，避免注入换行或控制序列.
+    """
+    return escape_log_text(f"{_name_of(func)} failed on attempt {attempt}/{attempts} ({err}); retrying in {wait:.3f}s")
 
 
 def _deprecation_message(

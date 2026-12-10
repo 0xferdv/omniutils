@@ -19,6 +19,7 @@ from __future__ import annotations
 import time
 from threading import Lock
 
+from omniutils.infra._fork import register_fork_reset
 from omniutils.utils.validation import require_int, require_number
 
 
@@ -75,6 +76,18 @@ class TokenBucket:
         self._rate = capacity / seconds
         self._tokens = float(capacity)
         self._updated = time.monotonic()
+        self._lock = Lock()
+        register_fork_reset(self)
+
+    def _reset_after_fork(self) -> None:
+        """fork 后在子进程里重建锁，令牌状态按写时复制保留.
+
+        Returns:
+            None: 无返回值.
+
+        设计逻辑：单调时钟跨 fork 连续，剩余令牌与补充时间点可以继续使用；
+        只需替换可能在 fork 瞬间被父进程其它线程持有的锁.
+        """
         self._lock = Lock()
 
     def acquire(self) -> float:

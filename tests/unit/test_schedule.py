@@ -98,6 +98,19 @@ def test_cron_step_range_and_list() -> None:
     assert cron.next_after(_ts(2024, 1, 1, 17, 45)) == pytest.approx(_ts(2024, 1, 1, 23, 0))
 
 
+def test_cron_star_step_in_day_fields_uses_and_semantics() -> None:
+    """日字段的 `*/n` 按 Vixie 视为通配：与受限星期做 AND，而不是 OR."""
+    cron = Cron("0 0 */2 * 1", timezone="UTC")
+    # 2024-01-08 是周一但日期为偶数，不满足 */2；下一次是 2024-01-15（周一且奇数）.
+    assert cron.next_after(_ts(2024, 1, 2)) == pytest.approx(_ts(2024, 1, 15))
+
+
+def test_cron_finds_feb_29_beyond_five_year_window() -> None:
+    """2096 之后的下一个 2/29 在 2104：搜索窗口必须覆盖这种最长闰日间隔."""
+    cron = Cron("0 0 29 2 *", timezone="UTC")
+    assert cron.next_after(_ts(2096, 3, 1)) == pytest.approx(_ts(2104, 2, 29))
+
+
 def test_cron_day_of_month_and_month() -> None:
     """跨月计算下一次日与月匹配."""
     cron = Cron("0 0 1 * *", timezone="UTC")

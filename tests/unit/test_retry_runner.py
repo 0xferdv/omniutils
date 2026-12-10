@@ -90,6 +90,20 @@ def test_run_sync_propagates_last_error_after_exhaustion() -> None:
     assert len(calls) == 2
 
 
+def test_run_sync_attempts_argument_overrides_policy_attempts() -> None:
+    """显式 attempts 必须生效, 不能被策略里的次数覆盖."""
+    calls: list[int] = []
+    policy = RetryPolicy(attempts=5, base_delay=0, jitter=0)
+
+    def invoke() -> None:
+        calls.append(1)
+        raise ClientConnectionError("still down")
+
+    with pytest.raises(ClientConnectionError):
+        run_sync(invoke, attempts=2, policy=policy, logger=logger, operation="probe")
+    assert len(calls) == 2
+
+
 async def test_run_async_single_attempt_skips_retry() -> None:
     """异步单次尝试路径同样不做重试."""
     calls: list[int] = []
@@ -101,6 +115,20 @@ async def test_run_async_single_attempt_skips_retry() -> None:
     with pytest.raises(ClientConnectionError):
         await run_async(invoke, attempts=1, policy=_POLICY, logger=logger, operation="probe")
     assert len(calls) == 1
+
+
+async def test_run_async_attempts_argument_overrides_policy_attempts() -> None:
+    """异步路径的 attempts 同样优先于策略次数."""
+    calls: list[int] = []
+    policy = RetryPolicy(attempts=5, base_delay=0, jitter=0)
+
+    async def invoke() -> None:
+        calls.append(1)
+        raise ClientConnectionError("still down")
+
+    with pytest.raises(ClientConnectionError):
+        await run_async(invoke, attempts=2, policy=policy, logger=logger, operation="probe")
+    assert len(calls) == 2
 
 
 async def test_run_async_retries_until_success() -> None:

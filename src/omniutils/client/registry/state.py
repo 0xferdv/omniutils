@@ -58,6 +58,9 @@ class SyncEntry:
             复用可避免探测卡死时反复建线程.
         starting: 在途 `open()` 的完成事件；非 None 表示已有线程在启动该实例，
             其它线程应等待事件而不是并发调用 `start()`.
+        close_event: 本次关闭完成的信号；并发 `close_named()` / `close_all()`
+            等待同一个关闭任务，而不是提前返回.
+        close_error: 本次关闭失败时的原始异常；成功或仍在进行中为 None.
     """
 
     client: Any
@@ -65,6 +68,8 @@ class SyncEntry:
     stuck: bool = False
     probe: tuple[Any, Future[Any]] | None = None
     starting: threading.Event | None = None
+    close_event: threading.Event | None = None
+    close_error: BaseException | None = None
 
 
 @dataclass

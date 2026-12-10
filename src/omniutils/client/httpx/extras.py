@@ -145,8 +145,7 @@ def idempotency_key_header(value: str | None = None) -> dict[str, str]:
         dict[str, str]: 只包含一个 `Idempotency-Key` 键的新字典.
 
     Raises:
-        TypeError: `value` 不是字符串.
-        ValidationError: `value` 为空、纯空白或含控制字符.
+        ClientConfigError: `value` 不是字符串、为空、纯空白或含控制字符.
         ValueError: `value` 含非 ASCII 字符，不适合直接放进 HTTP 头.
 
     设计逻辑：使用调用方提供的键可以跨重试复用；未提供时用 UUID4，

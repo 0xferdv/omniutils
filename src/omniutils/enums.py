@@ -39,6 +39,17 @@ def _safe_get(mapping: Any, key: Any, default: Any) -> Any:
         return default
 
 
+def _rejects_loose_number(value: Any) -> bool:
+    """查询期拒绝 bool 与 float 形式的取值.
+
+    参数：`value` 是调用方传入的待查询值.
+    返回：需要按“不存在”处理时返回 True.
+    原因：`True == 1`、`1.0 == 1` 且哈希相同，字典查找会命中成员，
+          绕过定义期对 bool/float 值的拒绝（`EnumValue` 只允许 str 与 int）.
+    """
+    return isinstance(value, (bool, float))
+
+
 def _member_map(cls: type[Any]) -> Mapping[str, Any]:
     """读取枚举的名称到成员映射.
 
@@ -101,6 +112,8 @@ class _EnumMixin:
         Returns:
             Self | None: 对应成员；值不存在时为 None.
         """
+        if _rejects_loose_number(val):
+            return None
         return cast("Self | None", _safe_get(_value_map(cls), val, None))
 
     @classmethod
@@ -118,12 +131,15 @@ class _EnumMixin:
             Any | None: 成员的 `value`；名称不存在时为 None.
         """
         member = _safe_get(_member_map(cls), name, None)
-        return member.value if member else None
+        # 成员值可以是 falsy（0、空串），只能用 None 判断“名称不存在”.
+        return member.value if member is not None else None
 
     @classmethod
     def to_maps(cls, exclude_vals: list[Any] | None = None) -> dict[Any, str]:
-        """导出值到描述的映射表，可选排除部分取值.
+        """导出值到展示标签的映射表，可选排除部分取值.
 
+        标签按 `label` 的优先级取 `desc`、`phrase`、`name`；
+        需要完整描述时改用 `to_desc_map`.
         以 `val` 而不是 `value` 作为键：两者在构造期被设为相同值，
         但 `val` 是显式字段，读取不依赖 Enum 的内部协议.
         数据来自 `_value2member_map_`，别名值不会产生重复条目.
@@ -133,11 +149,11 @@ class _EnumMixin:
                 None 或空列表表示不排除，空列表因此与 None 等价.
 
         Returns:
-            dict[Any, str]: 值到描述的映射，保持首次定义顺序.
+            dict[Any, str]: 值到标签的映射，保持首次定义顺序.
         """
         if not exclude_vals:
-            return {v.val: v.desc for v in _value_map(cls).values()}
-        return {v.val: v.desc for v in _value_map(cls).values() if v.val not in exclude_vals}
+            return {v.val: v.label for v in _value_map(cls).values()}
+        return {v.val: v.label for v in _value_map(cls).values() if v.val not in exclude_vals}
 
     @classmethod
     def is_valid(cls, val: EnumValue) -> bool:
@@ -153,6 +169,8 @@ class _EnumMixin:
         Returns:
             bool: 值存在于 `_value2member_map_` 时返回 True.
         """
+        if _rejects_loose_number(val):
+            return False
         return _safe_get(_value_map(cls), val, None) is not None
 
     @classmethod
@@ -170,6 +188,8 @@ class _EnumMixin:
         Returns:
             Self | None: 对应成员；值不存在时原样返回 `default`.
         """
+        if _rejects_loose_number(val):
+            return default
         return cast("Self | None", _safe_get(_value_map(cls), val, default))
 
     @classmethod
@@ -212,7 +232,7 @@ class _EnumMixin:
         Returns:
             list[str]: 全部枚举名称（含别名）.
         """
-        return [m.name for m in _member_map(cls).values()]
+        return list(_member_map(cls).keys())
 
     @classmethod
     def to_choices(
@@ -240,10 +260,10 @@ class _EnumMixin:
         """
         exclude = list(exclude_vals or ())
         result: list[dict[str, Any]] = []
-        for m in _member_map(cls).values():
+        for name, m in _member_map(cls).items():
             if m.val in exclude:
                 continue
-            item: dict[str, Any] = {"value": m.val, "name": m.name}
+            item: dict[str, Any] = {"value": m.val, "name": name}
             if with_label:
                 item["label"] = m.label
             result.append(item)
@@ -251,10 +271,10 @@ class _EnumMixin:
 
     @classmethod
     def to_desc_map(cls, exclude_vals: list[Any] | None = None) -> dict[Any, str]:
-        """获取所有枚举值与描述.
+        """获取所有枚举值与描述字符串.
 
-        是 `to_maps` 的语义化别名：调用方用“描述映射”表达意图，
-        内部保持单一实现，避免两套导出逻辑产生偏差.
+        与 `to_maps`（值到 label）区分：这里只导出 `desc` 字段，
+        适合需要“完整描述”而不是“展示标签”的场景.
         值唯一，因此别名不会造成重复键.
 
         Args:
@@ -264,7 +284,10 @@ class _EnumMixin:
         Returns:
             dict[Any, str]: 值到描述的映射.
         """
-        return cls.to_maps(exclude_vals)
+        values = _value_map(cls).values()
+        if not exclude_vals:
+            return {v.val: v.desc for v in values}
+        return {v.val: v.desc for v in values if v.val not in exclude_vals}
 
     @property
     def label(self) -> str:

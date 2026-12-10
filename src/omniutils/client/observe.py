@@ -78,6 +78,33 @@ class ClientEvent:
 Observer = Callable[[ClientEvent], None]
 
 
+class _Outcome:
+    """`_observed()` 体内可选的显式结果覆盖.
+
+    设计逻辑：正常退出默认记 `success`；语义上是失败但无需抛异常的返回
+    （例如 `raise_for_status=False` 的 5xx 响应）可在体内调用
+    `mark_failure()`，退出时按 `failure` 计，并带上状态码等错误标签.
+    """
+
+    __slots__ = ("error", "failed")
+
+    def __init__(self) -> None:
+        self.failed = False
+        self.error = ""
+
+    def mark_failure(self, error: str = "") -> None:
+        """把本次操作标记为失败.
+
+        Args:
+            error (str, optional): 事件里的错误标签，通常是 `HTTP 503` 这类文本.
+
+        Returns:
+            None: 无返回值.
+        """
+        self.failed = True
+        self.error = error
+
+
 class ObserverMixin:
     """给客户端混入 `set_observer()` 与 `_emit()`.
 
@@ -139,49 +166,60 @@ class ObserverMixin:
             _OBSERVER_LOGGER.warning("client observer callback failed: %s", escape_log_text(err))
 
     @contextmanager
-    def _observed(self, operation: str) -> Iterator[None]:
-        """同步上下文：正常退出记 success，异常退出记 failure/circuit_open."""
+    def _observed(self, operation: str) -> Iterator[_Outcome]:
+        """同步上下文：正常退出记 success，异常退出记 failure/circuit_open.
+
+        体内可对返回的响应调用 `mark_failure()` 覆盖默认的成功记账.
+        """
         started = time.perf_counter()
-        outcome = "failure"
+        result = "failure"
         error = ""
+        note = _Outcome()
         try:
-            yield
+            yield note
         except asyncio.CancelledError as err:
             # 取消不是后端失败：单独归类，避免污染失败率与延迟统计.
             error = type(err).__name__
-            outcome = "cancelled"
+            result = "cancelled"
             raise
         except BaseException as err:
             error = type(err).__name__
             if isinstance(err, ClientCircuitOpenError):
-                outcome = "circuit_open"
+                result = "circuit_open"
             raise
         else:
-            outcome = "success"
+            if note.failed:
+                error = note.error
+            else:
+                result = "success"
         finally:
-            self._emit(operation, outcome, duration=time.perf_counter() - started, error=error)
+            self._emit(operation, result, duration=time.perf_counter() - started, error=error)
 
     @asynccontextmanager
-    async def _aobserved(self, operation: str) -> AsyncIterator[None]:
+    async def _aobserved(self, operation: str) -> AsyncIterator[_Outcome]:
         """异步上下文，语义与 `_observed()` 相同."""
         started = time.perf_counter()
-        outcome = "failure"
+        result = "failure"
         error = ""
+        note = _Outcome()
         try:
-            yield
+            yield note
         except asyncio.CancelledError as err:
             error = type(err).__name__
-            outcome = "cancelled"
+            result = "cancelled"
             raise
         except BaseException as err:
             error = type(err).__name__
             if isinstance(err, ClientCircuitOpenError):
-                outcome = "circuit_open"
+                result = "circuit_open"
             raise
         else:
-            outcome = "success"
+            if note.failed:
+                error = note.error
+            else:
+                result = "success"
         finally:
-            self._emit(operation, outcome, duration=time.perf_counter() - started, error=error)
+            self._emit(operation, result, duration=time.perf_counter() - started, error=error)
 
 
 @dataclass

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from omniutils.client.errors import (
@@ -32,6 +33,7 @@ from omniutils.client.errors import (
 from omniutils.client.httpx.helpers import (
     _HTTP_CLIENT_ERROR_STATUS,
     _HTTP_SERVER_ERROR_STATUS,
+    _HTTP_TOO_MANY_REQUESTS_STATUS,
     _IDEMPOTENT,
     _load_httpx,
     _retry_after_seconds,
@@ -64,8 +66,8 @@ class _HttpxShared:
         """把 `HttpxMeta` 翻译成 `httpx` 客户端构造参数.
 
         设计逻辑：延迟到建池时才调用，未安装 `httpx` 时不会在构造配置阶段报错；
-        `timeout` 拆成总超时与建连超时，`limits` 同时约束总连接数与空闲长连接数，
-        保证资源上限来自配置而不是驱动默认值.
+        `timeout` 拆成单次尝试的读写/池等待超时与建连超时（每次重试重新计时），
+        `limits` 同时约束总连接数与空闲长连接数，保证资源上限来自配置而不是驱动默认值.
         代理为 `None` 时不传该键，避免覆盖 `trust_env` 从环境变量读取到的代理.
 
         Args:
@@ -161,6 +163,10 @@ class _HttpxShared:
         if isinstance(err, httpx.PoolTimeout):
             # 本地连接池排满不是后端故障：不重试，也不计入熔断失败.
             return ClientPoolExhaustedError(f"{where} connection pool exhausted: {detail}")
+        if isinstance(err, (httpx.UnsupportedProtocol, httpx.InvalidURL, httpx.LocalProtocolError)):
+            # 相对 URL、非法协议/头部等本地请求构造错误与后端无关：
+            # 按配置错误上报，既避免重试放大，也避免触发熔断.
+            return ClientConfigError(f"{where} invalid request: {detail}")
         if isinstance(err, httpx.TimeoutException):
             return ClientTimeoutError(f"{where} timed out: {detail}")
         if isinstance(err, httpx.TransportError):
@@ -185,6 +191,23 @@ class _HttpxShared:
         return isinstance(mapped, (ClientConnectionError, ClientTimeoutError)) and not isinstance(
             mapped, ClientPoolExhaustedError
         )
+
+    @staticmethod
+    def _status_is_failure(status: int) -> bool:
+        """判断已返回的响应是否仍应计为后端失败（5xx 与 429）.
+
+        Args:
+            status (int): HTTP 状态码.
+
+        Returns:
+            bool: 后端过载或服务端错误返回 `True`.
+
+        设计逻辑：`raise_for_status=False` 时 5xx/429 以返回值形式出现，
+        不抛异常就无法被熔断器与指标看到；这里给出统一判定，
+        让同步、异步、请求与流式四条路径使用同一条规则.
+        普通 4xx 表示后端已响应，调用方请求有问题，不应触发熔断.
+        """
+        return status >= _HTTP_SERVER_ERROR_STATUS or status == _HTTP_TOO_MANY_REQUESTS_STATUS
 
     def _response_error(self, response: httpx.Response, method: str, *, body: str | None = None) -> ClientError:
         """把非成功响应转换成带上下文的客户端异常.
@@ -305,6 +328,7 @@ class _HttpxShared:
 
         设计逻辑：重试日志放在真正 sleep 之前，排障时能明确看到等待窗口；
         原因文本可能来自驱动，必须先转义，防止 CR/LF 伪造日志行.
+        日志是旁路：handler 异常不能中止重试或改变调用结果.
 
         Args:
             method (str): HTTP 方法.
@@ -317,12 +341,13 @@ class _HttpxShared:
         Returns:
             无.
         """
-        self._logger.warning(
-            "%s %s failed on attempt %d/%d; retrying in %.3fs: %s",
-            method,
-            redact_url(url),
-            attempt,
-            attempts,
-            delay,
-            _safe_error_text(reason),
-        )
+        with suppress(Exception):
+            self._logger.warning(
+                "%s %s failed on attempt %d/%d; retrying in %.3fs: %s",
+                method,
+                redact_url(url),
+                attempt,
+                attempts,
+                delay,
+                _safe_error_text(reason),
+            )

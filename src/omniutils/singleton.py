@@ -84,6 +84,10 @@ _CONSTRUCTION_LOCK: threading.RLock = threading.RLock()
 # 用于区分"本进程创建的实例"与"从父进程继承的实例"（见 `_reset_after_fork` / `shutdown_all`）.
 _GENERATION: int = 0
 
+# 实例发布序号：每次 `_publish` 加 1（在 `_CONSTRUCTION_LOCK` 内）.
+# `shutdown_all()` 按该序号的逆序关闭，使"构造期创建依赖"的常见写法先关依赖方.
+_CREATION_SEQ: int = 0
+
 _ATFORK_REGISTERED = False
 _ATEXIT_REGISTERED = False
 
@@ -98,6 +102,8 @@ class _Slot:
 
     __slots__ = (
         "aio_task",
+        "closing",
+        "created_seq",
         "creating",
         "epoch",
         "generation",
@@ -119,6 +125,9 @@ class _Slot:
         self.instance: Any = _MISSING
         # 实例所属的进程代数：fork 后用于区分本进程创建的实例与继承来的实例.
         self.generation = _GENERATION
+        # 实例的发布序号：`shutdown_all()` 按逆序关闭，近似依赖收尾顺序.
+        # 只在发布时写入，未创建实例时为 0.
+        self.created_seq = 0
         # "创建尝试"的代数：每次 `_discard`（`reset_instance` / `clear_all`）递增.
         # 在途的异步初始化据此识别本次尝试是否已被作废，见 `_acreate_instance`.
         self.epoch = 0
@@ -128,6 +137,9 @@ class _Slot:
         self.warned = False
         # 在途的异步初始化任务（单飞）：见 `aget`.
         self.aio_task: asyncio.Task[Any] | None = None
+        # `shutdown_all()` 的认领标记：为 True 时其它并发调用跳过该实例，
+        # 避免同一个实例被重复 close.
+        self.closing = False
 
 
 class SingletonError(RuntimeError):
@@ -190,6 +202,8 @@ def _discard(slot: _Slot) -> None:
     # 丢弃相当于回到起点，之前的"参数被忽略"告警应当重新计数.
     slot.warned = False
     slot.aio_task = None
+    # 旧实例已被替换，后续新建的实例必须能再次被 `shutdown_all()` 认领.
+    slot.closing = False
     slot.epoch += 1
 
 
@@ -215,14 +229,18 @@ def _publish(cls: type[Any], slot: _Slot, instance: Any) -> None:
 
     写槽位与记录代数同时进行：fork 后的子进程依靠 `generation` 区分本进程创建的
     实例与继承来的实例，因此实例公开时必须已携带该代数.
+    同时分配单调递增的发布序号，供 `shutdown_all()` 按逆创建序关闭.
 
     Args:
         cls (type[Any]): 目标类.
         slot (_Slot): 该类的私有槽.
         instance (Any): 已完整初始化（含 `__ainit__`）的实例.
     """
+    global _CREATION_SEQ
     slot.instance = instance
     slot.generation = _GENERATION
+    _CREATION_SEQ += 1
+    slot.created_seq = _CREATION_SEQ
     _register_atexit()
     logger.debug("Singleton created: %s", cls.__qualname__)
 
@@ -538,7 +556,8 @@ class SingletonMeta(abc.ABCMeta):
     10. fork 出的子进程更换新锁并清除在途异步任务，但保留继承来的实例
         （见 `_reset_after_fork`）.
     11. `await Cls.aget()` 驱动可选的 `async def __ainit__`，并发 await 单飞.
-    12. `SingletonMeta.shutdown_all()` 对本进程创建的实例调用 `close()`.
+    12. `SingletonMeta.shutdown_all()` 对本进程创建的实例调用 `close()`，
+        并作废尚未发布的在途 `aget()` 初始化.
 
     用法
     ----
@@ -784,9 +803,16 @@ class SingletonMeta(abc.ABCMeta):
 
         Raises:
             SingletonError: 该类必须通过 `aget()` 创建，或构造过程中递归构造了自身.
+                必须通过 `aget()` 创建时会在改动任何状态之前失败，旧实例保持可用.
         """
-        logger.warning("Resetting singleton instance: %s", cls.__qualname__)
         slot = _slot_of(cls)
+        if slot.needs_ainit:
+            # 先失败再动状态：旧实例仍然有效；异步单例应使用 clear_all() + aget() 重建.
+            raise SingletonError(
+                f"{cls.__qualname__} defines __ainit__ and cannot be rebuilt with reset_instance(); "
+                f"use clear_all() and `await {cls.__qualname__}.aget()` instead",
+            )
+        logger.warning("Resetting singleton instance: %s", cls.__qualname__)
         old: Any = _MISSING
         try:
             with _CONSTRUCTION_LOCK:
@@ -824,8 +850,15 @@ class SingletonMeta(abc.ABCMeta):
         只处理当前进程代数中创建的实例：fork 出的子进程会继承父进程的实例，
         但这些实例背后的 socket / 连接池由父子进程共享，在子进程中 close 会中断
         父进程的连接，因此跳过它们（见 `_reset_after_fork`）.
+        尚未发布的在途 `aget()` 初始化同样被作废：快照时推进槽位 epoch 并尽力取消
+        初始化任务，实例收尾时被关闭，等待者收到 `SingletonError`（自然完成）或
+        `CancelledError`（被取消）. 因此本方法返回后，不会再有本进程实例在本方法
+        之后发布并失去关闭机会.
 
         `close()` 在锁外调用：用户代码可能执行 I/O，本项目的约束是不在持锁状态下做 I/O.
+        按实例发布序号的逆序关闭：依赖方通常在构造期先创建被依赖方，逆序能让
+        依赖方先于被依赖方完成收尾；这只是可复现的尽力顺序，不是依赖保证——
+        `close()` 必须幂等，且不得依赖其它单例仍处于打开状态.
         单个 `close()` 抛异常不影响其余实例，取舍与日志写线程一致：
         异常不向外传播.
         抛过异常的类仍会被清出槽位（不保留半关闭的实例），只是不计入返回值.
@@ -835,36 +868,72 @@ class SingletonMeta(abc.ABCMeta):
         Returns:
             list[type[Any]]: 成功调用过 `close()` 的类.
                 没有 `close()` 或 `close()` 抛错的类不在其中.
+
+        设计逻辑：快照阶段在构造锁内给每个待关闭实例打上 `closing` 标记，
+        并发调用会跳过已认领的实例，避免同一实例被 double-close.
+        清理阶段放在 `finally` 中：`close()` 虽逐项吞异常，
+        但线程仍可能被其它控制流中断，认领标记不能因此永久残留.
         """
         classes = _snapshot_classes()
-        pending: list[tuple[type[Any], Any]] = []
+        pending: list[tuple[type[Any], Any, int]] = []
+        inflight: list[asyncio.Task[Any]] = []
         with _CONSTRUCTION_LOCK:
             for cls in classes:
                 slot = _slot_of(cls)
+                if slot.closing:
+                    # 另一个 shutdown_all 已认领该实例，本次跳过.
+                    continue
                 if slot.instance is not _MISSING and slot.generation == _GENERATION:
-                    pending.append((cls, slot.instance))
-        closed: list[type[Any]] = []
-        for cls, instance in pending:
-            close = getattr(instance, "close", None)
-            if close is None:
+                    slot.closing = True
+                    pending.append((cls, slot.instance, slot.created_seq))
+                elif slot.aio_task is not None:
+                    # shutdown 与在途 `aget()` 并发：实例尚未发布，上面的快照看不到它.
+                    # 推进 epoch 使 `_acreate_instance` 收尾时判定为 superseded：
+                    # 实例在发布前就被本次 shutdown 作废，由初始化任务自行关闭，
+                    # 不会出现"shutdown 返回之后才发布、且再无人关闭"的实例.
+                    # 清空 `aio_task` 让后续 `aget()` 可以重新发起初始化.
+                    task = slot.aio_task
+                    slot.aio_task = None
+                    slot.epoch += 1
+                    inflight.append(task)
+        # 在途初始化已无意义：尽力取消，让被阻塞的 `__ainit__` 尽快收尾.
+        # 取消只是加速；即使事件循环已关闭或任务正运行在其它线程，
+        # superseded 分支在任务完成时同样会关闭实例并让等待者收到异常.
+        for task in inflight:
+            if task.done():
                 continue
-            try:
-                close()
-            except BaseException:
-                # 退出或收尾阶段，单个 close 失败不应阻断其余实例的清理.
-                logger.exception("failed to close singleton %s", cls.__qualname__)
-            else:
-                closed.append(cls)
-        with _CONSTRUCTION_LOCK:
-            for cls, instance in pending:
-                slot = _slot_of(cls)
-                # 只清理确实是本次关掉的那个实例：`close()` 在锁外执行，期间可能有
-                # 调用方通过 `reset_instance()` 创建新一代实例.
-                # 无条件 `_discard` 会将该新实例从槽中移除，而它从未被 `close()` 调用，
-                # 调用方只剩一个未被关闭的实例.
-                # 身份比较使这一步清理是有条件且幂等的.
-                if slot.instance is instance:
-                    _discard(slot)
+            with contextlib.suppress(RuntimeError):
+                task.get_loop().call_soon_threadsafe(task.cancel)
+        # 逆创建序关闭：依赖方通常在构造期创建被依赖方，因此逆序让依赖方先收尾.
+        # 这只是对依赖关系的最佳近似：若依赖方晚于被依赖方创建但先于其关闭才有问题，
+        # 未声明依赖关系的实例间没有可推导的偏序.
+        pending.sort(key=lambda item: item[2], reverse=True)
+        closed: list[type[Any]] = []
+        try:
+            for cls, instance, _ in pending:
+                close = getattr(instance, "close", None)
+                if close is None:
+                    continue
+                try:
+                    close()
+                except BaseException:
+                    # 退出或收尾阶段，单个 close 失败不应阻断其余实例的清理.
+                    logger.exception("failed to close singleton %s", cls.__qualname__)
+                else:
+                    closed.append(cls)
+        finally:
+            with _CONSTRUCTION_LOCK:
+                for cls, instance, _ in pending:
+                    slot = _slot_of(cls)
+                    # 只清理确实是本次关掉的那个实例：`close()` 在锁外执行，期间可能有
+                    # 调用方通过 `reset_instance()` 创建新一代实例.
+                    # 无条件 `_discard` 会将该新实例从槽中移除，而它从未被 `close()` 调用，
+                    # 调用方只剩一个未被关闭的实例.
+                    # 身份比较使这一步清理是有条件且幂等的.
+                    if slot.instance is instance:
+                        _discard(slot)
+                    else:
+                        slot.closing = False
         return closed
 
     @staticmethod
@@ -912,6 +981,8 @@ class Singleton(metaclass=SingletonMeta):
         `SingletonMeta.shutdown_all()`；本方法在锁外调用，因此允许执行 I/O.
         抛异常只影响当前实例（记录为一条 ERROR 日志，其余实例照常关闭）.
         持有连接池、文件或后台线程的单例应覆写本方法.
+        覆写必须幂等，且不得依赖其它单例仍处于打开状态：
+        `shutdown_all()` 的逆创建序只是尽力顺序，不是依赖保证.
 
         Returns:
             None: 无返回值；子类覆写时也应保持无返回值的契约.

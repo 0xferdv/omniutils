@@ -49,8 +49,10 @@ class HttpxMeta(MetaBase):
         base_url (str, optional): 基础地址，默认空串，表示调用时必须给绝对 URL.
         headers (Mapping[str, str], optional): 默认请求头，默认空映射；
             构造时复制并转为只读，键值必须是字符串且不能含控制字符.
-        timeout (float, optional): 总超时秒数，默认 10.0，必须大于 0.
-        connect_timeout (float, optional): 建连超时秒数，默认 5.0，必须大于 0.
+        timeout (float, optional): 单次尝试的读写/池等待超时秒数，默认 10.0，
+            必须大于 0；每次重试都会重新计时，不是整个调用链的总预算.
+        connect_timeout (float, optional): 单次尝试的建连超时秒数，默认 5.0，
+            必须大于 0；同样按每次尝试重新计时.
         max_connections (int, optional): 连接池上限，默认 100，必须大于 0.
         max_keepalive (int, optional): 空闲长连接上限，默认 20，
             必须在 `[0, max_connections]` 内.
@@ -73,8 +75,8 @@ class HttpxMeta(MetaBase):
     Attributes:
         base_url (str): 基础地址，空串表示调用时必须给绝对 URL.
         headers (Mapping[str, str]): 默认请求头，构造时转成只读映射，不进日志.
-        timeout (float): 总超时秒数.
-        connect_timeout (float): 建连超时秒数.
+        timeout (float): 单次尝试的读写/池等待超时秒数；重试按每次尝试重新计时.
+        connect_timeout (float): 单次尝试的建连超时秒数.
         max_connections (int): 连接池上限.
         max_keepalive (int): 空闲长连接上限.
         verify (bool | str | os.PathLike): TLS 校验开关，或 CA 文件路径.

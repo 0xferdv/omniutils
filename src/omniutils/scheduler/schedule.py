@@ -27,9 +27,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 # 抖动只影响触发时间，不用于任何安全用途.
 _RNG: Final[random.Random] = random.Random()  # noqa: S311 - jitter only, not security-sensitive
 
-# Cron 向前搜索的上限：5 年.
-# 返回 `inf` 表示该表达式在可预见范围内不会触发，调度器会将其视为永不触发.
-_MAX_SEARCH_DAYS: Final[int] = 366 * 5
+# Cron 向前搜索的上限：9 年.
+# 闰日表达式（如 2 月 29 日）在 2096 之后的下一次是 2104，间隔接近 8 年；
+# 5 年窗口会把合法表达式误判为永不触发.
+_MAX_SEARCH_DAYS: Final[int] = 366 * 9
 
 # Cron 表达式的字段数量与星期归一值.
 _CRON_FIELD_COUNT: Final[int] = 5
@@ -241,7 +242,9 @@ class _CronField:
 
     Args:
         allowed (frozenset[int]): 允许的取值集合，星期字段已把 7 归一为 0.
-        wildcard (bool): 原始文本是否为单个 `*`；用于日与星期字段的 OR 语义.
+        wildcard (bool): 原始文本是否以 `*` 开头；用于日与星期字段的 OR 语义.
+            `*/n` 同样算通配：Vixie cron 以字段首字符是否为 `*` 设置
+            DOM_STAR / DOW_STAR，`*/2` 并不参与“两字段都受限”的 OR 判断.
 
     设计逻辑：只保留调度需要的集合与通配标记；
     解析期完成范围、步长与取值下限校验，运行期只做集合成员判断.
@@ -282,7 +285,7 @@ def _parse_cron_field(
         raise ValueError(f"Cron {where} field is empty")
     if "?" in text:
         raise ValueError(f"Cron {where} field does not accept '?'; use '*' to mean every value")
-    wildcard = text == "*"
+    wildcard = text.startswith("*")
     values: set[int] = set()
     for part in text.split(","):
         if not part:
@@ -343,7 +346,9 @@ def _resolve_timezone(name: str) -> tzinfo | None:
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError) as err:
-        raise ValueError(f"Cron timezone is unknown: {name!r}") from err
+        raise ValueError(
+            f"Cron timezone is unknown: {name!r}; on Windows install the 'tzdata' package for IANA zones"
+        ) from err
 
 
 def _cron_weekday(value: datetime) -> int:
@@ -450,17 +455,14 @@ class Cron:
         Returns:
             bool: 是否匹配.
 
-        设计逻辑：两个字段都受限时取 OR；一个为 `*` 时只看另一个；
-        两个都是 `*` 时任意日期都匹配. 这是传统 cron 的日期语义.
+        设计逻辑：两个字段都受限（均不以 `*` 开头）时取 OR；
+        任一字段以 `*` 开头（含 `*/n`）时取 AND——`*/n` 的允许集合仍会过滤，
+        与 Vixie cron 的 DOM_STAR / DOW_STAR 语义一致.
         """
         day_of_month = value.day in self._day_of_month.allowed
         day_of_week = _cron_weekday(value) in self._day_of_week.allowed
-        if self._day_of_month.wildcard and self._day_of_week.wildcard:
-            return True
-        if self._day_of_month.wildcard:
-            return day_of_week
-        if self._day_of_week.wildcard:
-            return day_of_month
+        if self._day_of_month.wildcard or self._day_of_week.wildcard:
+            return day_of_month and day_of_week
         return day_of_month or day_of_week
 
     def _candidate_timestamps(self, value: datetime) -> list[float]:
@@ -475,6 +477,8 @@ class Cron:
 
         设计逻辑：显式时区下同时计算 `fold=0` 与 `fold=1`；
         春季跳变导致墙钟时间不存在时，后续 `_is_represented` 会过滤掉.
+        `local` 时区只能依赖平台 `mktime`：它的 `fold` 处理不可移植，
+        因此折叠的重复墙钟时刻只产生一个候选，由平台选择其中一次触发.
         """
         if self._tz is None:
             return [value.timestamp()]
@@ -486,7 +490,7 @@ class Cron:
         return sorted((first_ts, second_ts))
 
     def _is_represented(self, value: datetime, timestamp: float) -> bool:
-        """确认时间戳在显式时区下确实对应该墙钟字段.
+        """确认时间戳在对应时区下确实对应该墙钟字段.
 
         Args:
             value (datetime): 候选墙钟时间.
@@ -497,11 +501,13 @@ class Cron:
 
         设计逻辑：DST 春季跳变时某些墙钟时间不存在，`datetime.timestamp()`
         会给出另一个实际时刻；用往返检查把这些候选剔除.
-        本地时区不做该检查，避免依赖平台 `mktime` 的细节.
+        `local` 时区同样做往返检查，避免平台 `mktime` 把不存在的本地时间
+        静默映射成偏移后的时刻；但它不枚举折叠的两个候选.
         """
         if self._tz is None:
-            return True
-        actual = datetime.fromtimestamp(timestamp, tz=self._tz)
+            actual = datetime.fromtimestamp(timestamp)
+        else:
+            actual = datetime.fromtimestamp(timestamp, tz=self._tz)
         return (
             actual.year,
             actual.month,
@@ -517,7 +523,7 @@ class Cron:
             now (float): POSIX 墙钟时间戳.
 
         Returns:
-            float: 下一次触发时间戳；5 年内没有匹配时返回 `inf`.
+            float: 下一次触发时间戳；搜索窗口（9 年）内没有匹配时返回 `inf`.
 
         Raises:
             ValueError: `now` 不是有限数值.

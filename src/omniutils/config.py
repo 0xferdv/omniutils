@@ -334,7 +334,11 @@ def _validate_toml_value(value: Any, hint: Any, where: str) -> Any:
     if inner is float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ConfigError(f"{where} must be a number; got {type(value).__name__}")
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            # 超大整数转换 finite 检查前就会溢出，统一归为配置错误.
+            raise ConfigError(f"{where} must be a finite number") from None
         if not math.isfinite(number):
             raise ConfigError(f"{where} must be a finite number")
         return number
@@ -377,8 +381,11 @@ def _parse_environment_value(text: str, hint: Any, where: str) -> Any:
         # 在抑制块外抛出新异常，防止 __context__ 保留带原始输入的错误.
         raise ConfigError(f"{where} must be an integer") from None
     if inner is float:
-        with suppress(ValueError):
+        try:
             number = float(text)
+        except ValueError:
+            # 与 int 分支一致：在转换失败处直接给出 ConfigError，不保留原始输入链.
+            raise ConfigError(f"{where} must be a number") from None
         if not math.isfinite(number):
             raise ConfigError(f"{where} must be a finite number")
         return number

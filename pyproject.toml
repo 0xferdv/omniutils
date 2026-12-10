@@ -1,8 +1,10 @@
 [project]
 name = "omniutils-core"
-version = "0.1.0"
+version = "0.1.1"
 description = "omniutils provides reusable modules for enums, singletons, decorators, caching, scheduling, configuration, file writes, observability, and client connections. The core package uses only the Python standard library. HTTP, Redis, RabbitMQ, MySQL, PostgreSQL, and SQLite drivers are optional extras."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 authors = [
     { name = "0xferdv", email = "qdsjprs@gmail.com" },
@@ -30,12 +32,16 @@ classifiers = [
     "Framework :: AsyncIO",
     "Typing :: Typed",
 ]
-dependencies = []
+dependencies = [
+    # Windows 不自带 IANA 时区数据库；`Cron(timezone="Asia/Shanghai")` 依赖 zoneinfo 数据.
+    "tzdata>=2024.1; sys_platform == 'win32'",
+]
 
 [project.urls]
 Homepage = "https://github.com/0xferdv/omniutils"
 # SSH 克隆：git@github.com:0xferdv/omniutils.git
-Repository = "git+ssh://git@github.com/0xferdv/omniutils.git"
+# PyPI 核心元数据只接受 http(s) URL，git+ssh 会让上传被 400 拒绝.
+Repository = "https://github.com/0xferdv/omniutils"
 Issues = "https://github.com/0xferdv/omniutils/issues"
 
 [project.optional-dependencies]

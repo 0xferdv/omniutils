@@ -21,7 +21,27 @@ from typing import Any
 
 # ASCII 控制字符（0x00-0x1F）、DEL（0x7F）与 C1 控制字符（0x80-0x9F）：
 # 会污染日志行，也可能被嵌进 URL / 头字段（U+0085 会被当作换行，U+009B 是 8 位 CSI）.
-_FORBIDDEN_CONTROL_CODES = frozenset({*range(32), 127, *range(0x80, 0xA0)})
+# 另拒绝不可见的 Unicode 格式化/分隔字符：双向控制（U+202A-202E、U+2066-2069、
+# U+200E/200F、U+061C）可以伪造日志显示顺序，零宽字符（U+200B、U+FEFF）、
+# 软连字符（U+00AD）与行/段分隔符（U+2028/2029）同样会隐藏配置值或伪造日志行.
+_FORBIDDEN_CONTROL_CODES = frozenset(
+    {
+        *range(32),
+        127,
+        *range(0x80, 0xA0),
+        0x00AD,
+        0x061C,
+        0x180E,
+        *range(0x200B, 0x2010),
+        0x2028,
+        0x2029,
+        *range(0x202A, 0x202F),
+        *range(0x2060, 0x2065),
+        *range(0x2066, 0x2070),
+        0xFEFF,
+        *range(0xFFF9, 0xFFFC),
+    }
+)
 
 
 class ValidationError(ValueError):
@@ -40,8 +60,8 @@ def require_text(value: Any, where: str, *, allow_empty: bool = False) -> str:
 
     设计逻辑：配置里的空串与全空白串通常意味着漏填，
     因此默认用 `strip()` 判断“空”；`allow_empty=True` 时只做类型与控制字符检查.
-    控制字符会污染日志行，也可能被嵌进 URL / 头字段，
-    配置值里没有合法用途，所以统一拒绝而不做转义.
+    控制字符与不可见的 Unicode 格式化字符会污染日志行、伪造显示顺序，
+    也可能被嵌进 URL / 头字段，配置值里没有合法用途，所以统一拒绝而不做转义.
     返回值是原值而不是 `strip()` 后的结果：校验不改变调用方数据.
 
     Args:
@@ -53,7 +73,7 @@ def require_text(value: Any, where: str, *, allow_empty: bool = False) -> str:
         str: 原值，未做任何裁剪或转换.
 
     Raises:
-        ValidationError: 不是字符串，或为空，或含控制字符.
+        ValidationError: 不是字符串，或为空，或含控制字符/不可见格式字符.
     """
     if not isinstance(value, str):
         raise ValidationError(f"{where} must be a string; got {type(value).__name__}")

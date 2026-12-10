@@ -60,7 +60,9 @@ def _is_connection_error(err: BaseException) -> bool:
         return True
     if isinstance(err, sqlite3.OperationalError):
         text = str(err).lower()
-        return any(word in text for word in ("locked", "unable to open", "disk i/o", "timed out"))
+        # "database is locked" 是并发争用而非连接损坏：连接本身仍可用，
+        # 归类为连接错误会丢弃健康连接、触发重试并计入熔断.
+        return any(word in text for word in ("unable to open", "disk i/o", "timed out"))
     module = type(err).__module__
     if module.startswith(("pymysql", "aiomysql")):
         args = getattr(err, "args", ())
@@ -292,8 +294,59 @@ async def _rollback_backend(backend: _AsyncBackend, conn: Any) -> bool:
     return True
 
 
+def _require_unique_columns(columns: Sequence[str]) -> None:
+    """拒绝重复字段名，映射结果无法表达同名列，静默保留最后一个等于丢列.
+
+    `SELECT a.id, b.id` 在默认游标下会得到两个同名 `id`；转成字典时只能保留
+    一个位置的值（保留先出现还是后出现取决于驱动），调用方拿到的是少了一列的数据.
+    这里在转换前一次性拒绝，并提示用别名消歧.
+
+    Args:
+        columns (Sequence[str]): `cursor.description` 中的字段名.
+
+    Raises:
+        ClientOperationError: 存在重复字段名.
+    """
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for name in columns:
+        if name in seen:
+            if name not in duplicates:
+                duplicates.append(name)
+        else:
+            seen.add(name)
+    if duplicates:
+        names = ", ".join(duplicates)
+        raise ClientOperationError(
+            f"result contains duplicate column names ({names}) that a mapping cannot represent; "
+            "alias the columns in the query, e.g. SELECT a.id AS a_id, b.id AS b_id"
+        )
+
+
+def _rows_to_dicts(rows: Sequence[Any], columns: Sequence[str]) -> list[dict[str, Any]]:
+    """批量把结果行转成字典，并在转换前检查字段名唯一性.
+
+    重复字段名只检查一次而不是每行检查，避免在大结果集上重复分配集合.
+
+    Args:
+        rows (Sequence[Any]): 驱动返回的全部行.
+        columns (Sequence[str]): 字段名.
+
+    Returns:
+        list[dict[str, Any]]: 行数据列表.
+
+    Raises:
+        ClientOperationError: 存在重复字段名.
+    """
+    _require_unique_columns(columns)
+    return [_row_to_dict(row, columns) for row in rows]
+
+
 def _row_to_dict(row: Any, columns: Sequence[str]) -> dict[str, Any]:
     """把一行结果转成字段名到值的映射.
+
+    调用方必须在进入大批量转换前用 `_require_unique_columns` 检查字段名；
+    单行入口（`fetch_one`）也遵守同一约束.
 
     Args:
         row (Any): 驱动返回的行.
@@ -323,10 +376,17 @@ def _row_to_tuple(row: Any, columns: Sequence[str]) -> tuple[Any, ...]:
     Returns:
         tuple[Any, ...]: 按列顺序排列的值.
     """
+    if isinstance(row, sqlite3.Row):
+        # sqlite3.Row 迭代的是值而不是键，`tuple(row)` 完整保留位置语义，同名列也能原样返回.
+        return tuple(row)
     if isinstance(row, Mapping):
+        # 映射行已经按名字折叠过重复列，再按 `columns` 取值会把同一列重复给出；
+        # 调用方要位置语义就必须先消除同名歧义.
+        _require_unique_columns(columns)
         return tuple(row[column] for column in columns)
     keys = getattr(row, "keys", None)
     if callable(keys):
+        _require_unique_columns(columns)
         return tuple(row[column] for column in columns)
     return tuple(row)
 

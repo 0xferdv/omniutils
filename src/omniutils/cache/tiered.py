@@ -6,11 +6,13 @@
 
 """同步两级缓存：本地 `TTLCache` + 可插拔远程存储 + 单飞加载.
 
-读路径固定为一级、二级、loader；同一 key 的并发加载只执行一次.
+读路径固定为一级、二级、loader；同一 key 的并发缺失只执行一次共享读路径：
+leader 先读二级，再执行 loader，等待者共享结果，避免本地过期瞬间并发打远端.
 依赖方向：本模块依赖 `omniutils.infra.cache`（`TTLCache`）与同包的 `store`，
 不依赖 `client`，因此远程存储可以是任意实现 `CacheStore` 的对象.
 关键取舍：单飞注册表由一把条件变量保护，loader 与远程 I/O 都在锁外执行；
 等待者不持有锁，只等待每个在途加载自己的事件，并受 `load_timeout` 约束.
+失效按 key 生效：`invalidate()` 只作废同一 key 的并发回填，不影响其它 key.
 """
 
 from __future__ import annotations
@@ -18,7 +20,8 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Condition, Event, Lock
 from typing import Literal
@@ -39,6 +42,9 @@ logger = logging.getLogger(__name__)
 
 type _Loader = Callable[[str], bytes | None]
 
+# 失效风暴下最多重试几次“等完旧 flight 再按新代数重读”，超过按加载超时处理.
+_MAX_STALE_FLIGHT_RETRIES = 8
+
 
 @dataclass
 class _Flight:
@@ -49,12 +55,97 @@ class _Flight:
     `value`、`error` 与 `aborted` 只在 `event` 设置后读取，事件提供必要的可见性顺序.
     `error` 只保存 `Exception`：`KeyboardInterrupt`、`SystemExit` 和
     `CancelledError` 属于控制流中断，不能共享给等待者，否则会打断无关线程.
+    `accept_backfill` 由 `invalidate()` 的失效窗口作废：窗口开始前已存在的 flight
+    被显式清除，窗口内新建的 flight 在创建时就带不可回填标记；失效之后完成的
+    远程读与 loader 结果因此不会写入缓存；已在等待的调用者仍会拿到完成值，
+    但该值可能早于失效.
+    `created_at` 用于识别长时间未返回的挂死加载；`abandoned` 标记它已被名额
+    等待者放弃，后续结果同样不再回填缓存.
     """
 
     event: Event = field(default_factory=Event)
     value: bytes | None = None
     error: Exception | None = None
     aborted: bool = False
+    created_at: float = field(default_factory=time.monotonic)
+    accept_backfill: bool = True
+    abandoned: bool = False
+
+
+class _KeyLock:
+    """单个 key 的互斥锁与引用计数."""
+
+    __slots__ = ("lock", "refs")
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.refs = 0
+
+
+class _KeyLockTable:
+    """按 key 分配的互斥锁表，供回填与失效按 key 串行化.
+
+    设计逻辑：远程写/删除只需要与同一个 key 的其它写操作互斥；
+    一把全局写锁会让慢 key 的远程 I/O 阻塞所有 key.
+    锁表本身由一把短锁保护，不在持锁时执行 I/O；
+    引用计数保证锁在最后一个使用者释放前不会被移出表，避免 ABA 式换锁.
+    """
+
+    __slots__ = ("_entries", "_guard")
+
+    def __init__(self) -> None:
+        self._guard = Lock()
+        self._entries: dict[str, _KeyLock] = {}
+
+    @contextmanager
+    def held(self, keys: tuple[str, ...]) -> Iterator[None]:
+        """按 key 字典序依次加锁，退出时逆序释放.
+
+        Args:
+            keys (tuple[str, ...]): 需要加锁的 key 集合，重复项自动去重.
+
+        Yields:
+            None: 持锁期间的控制权.
+
+        设计逻辑：所有调用方都按同一全序加锁，多 key 的 invalidate 与
+        单 key 的回填不会形成环路等待；不同 key 之间完全并行.
+        """
+        acquired: list[tuple[str, Lock]] = []
+        try:
+            acquired.extend((key, self._acquire(key)) for key in sorted(set(keys)))
+            yield
+        finally:
+            for key, lock in reversed(acquired):
+                self._release(key, lock)
+
+    def _acquire(self, key: str) -> Lock:
+        with self._guard:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _KeyLock()
+                self._entries[key] = entry
+            entry.refs += 1
+        lock = entry.lock
+        try:
+            lock.acquire()
+        except BaseException:
+            # 拿到锁之前被中断（例如阻塞等待时的 KeyboardInterrupt）：
+            # 回滚引用计数，避免锁表项永久残留.
+            with self._guard:
+                entry.refs -= 1
+                if entry.refs <= 0 and self._entries.get(key) is entry:
+                    del self._entries[key]
+            raise
+        return lock
+
+    def _release(self, key: str, lock: Lock) -> None:
+        lock.release()
+        with self._guard:
+            entry = self._entries.get(key)
+            if entry is not None and entry.lock is lock:
+                entry.refs -= 1
+                if entry.refs <= 0:
+                    del self._entries[key]
 
 
 class TieredCache:
@@ -72,7 +163,8 @@ class TieredCache:
         local_ttl (float): 一级条目的逻辑存活秒数，必须为正数.
             实际寿命取它与 `TTLCache` 自身 TTL 的较短者.
         remote_ttl (float): 写入二级缓存的默认过期秒数，必须为正数.
-        max_inflight (int, optional): 不同 key 同时在途的 loader 上限，默认 128.
+        max_inflight (int, optional): 不同 key 同时在途的登记上限，默认 128.
+            等待名额超过 `load_timeout` 时，放弃本次等待开始前已登记的最老加载.
         load_timeout (float, optional): 等待共享结果或加载名额的最长秒数，默认 5.0.
             只约束等待，不约束已经开始执行的 loader.
         on_remote_error (Literal["fallback", "raise"], optional):
@@ -87,10 +179,13 @@ class TieredCache:
         ValueError: 数值参数越界或 `on_remote_error` 非法.
 
     Note:
-        一级缓存的容量与自身 TTL 由调用方控制；`local_ttl` 只负责逻辑过期，
-        不会主动删除底层条目。
-        需要回收内存时，请给 `local` 设置 `maxsize` 或更短的自身 TTL，
+        一级缓存的容量与自身 TTL 由调用方控制；`local_ttl` 负责逻辑过期，
+        读取到逻辑过期条目时会顺手删除该条目，但从未再次访问的条目不会被主动清理。
+        需要严格回收内存时，请给 `local` 设置 `maxsize` 或更短的自身 TTL，
         并且不要与其它原始值共享同一个 `TTLCache`.
+        `max_inflight` 是活跃登记上限，不是线程或任务总数上限：被放弃的挂死加载
+        不会被中断（同步无法安全终止线程），它会继续在调用方线程中运行，
+        因此实际并发可能短暂超出该上限.
 
     设计逻辑：参数在构造期校验并固定，运行期不再修改；
     因此热路径不必为配置变化加同步，统计与单飞结构也只创建一次.
@@ -116,7 +211,8 @@ class TieredCache:
             local_ttl (float): 一级逻辑存活秒数.
             remote_ttl (float): 二级默认过期秒数.
             max_inflight (int, optional): 不同 key 在途加载上限，默认 128.
-            load_timeout (float, optional): 等待超时秒数，默认 5.0.
+            load_timeout (float, optional): 等待超时秒数，默认 5.0；
+                名额等待超时后放弃本次等待开始前已登记的挂死加载.
             on_remote_error (Literal["fallback", "raise"], optional):
                 远程失败策略，默认 `fallback`.
             cache_none (bool, optional): 是否缓存 `None`，默认 `False`.
@@ -143,10 +239,11 @@ class TieredCache:
         self._on_remote_error: Literal["fallback", "raise"] = on_remote_error
         self._cache_none = cache_none
         self._condition = Condition()
-        # 失效代数与回填共用条件锁；写锁只串行化 loader 回填和 invalidate 的远程删除，
-        # 避免旧 loader 在删除完成后重新写回二级缓存.
-        self._mutation_lock = Lock()
-        self._generation = 0
+        # 按 key 的写锁：loader 回填与 invalidate 的远程删除只对同一个 key 互斥，
+        # 慢 key 的远程 I/O 不会阻塞其它 key.
+        self._key_locks = _KeyLockTable()
+        # 正在失效的 key：窗口内新建的 flight 直接带不可回填标记.
+        self._invalidating_keys: set[str] = set()
         self._inflight: dict[str, _Flight] = {}
         self._hits = 0
         self._misses = 0
@@ -157,6 +254,7 @@ class TieredCache:
         self._singleflight_waits = 0
         self._rejected = 0
         self._fallbacks = 0
+        self._abandoned_loads = 0
 
     def get_or_load(
         self,
@@ -167,10 +265,12 @@ class TieredCache:
     ) -> bytes | None:
         """读取缓存，未命中时执行 loader 并回填.
 
-        读路径依次为一级、二级、loader；同一 key 的并发调用只执行一次 loader.
+        读路径依次为一级、二级、loader；同一 key 的并发调用只执行一次共享读路径.
         等待共享结果或加载名额受 `load_timeout` 约束，超时抛出 `TimeoutError`.
-        设计逻辑：一级命中与二级回填在锁外完成，只有注册表与计数器在锁内更新；
-        leader 执行 loader 前一定释放锁，等待者也不持有锁，避免慢加载阻塞其它 key.
+        设计逻辑：一级命中在锁外完成，只有注册表与计数器在锁内更新；
+        leader 负责二级读取与 loader，二者都在锁外执行；
+        等待者也不持有锁，避免慢加载阻塞其它 key.
+        二级读取同样由单飞合并：本地过期瞬间 N 个并发调用只打一次远端.
         二级失败按 `on_remote_error` 处理；`fallback` 模式继续加载并计数，
         `raise` 模式原样抛出远程异常.
 
@@ -189,63 +289,106 @@ class TieredCache:
                 `CancelledError` 中断时，等待者收到该错误而不是原始控制流异常.
             Exception: loader 或远程存储在 `raise` 模式下抛出的原始异常.
 
-        设计逻辑：`misses` 统计所有两级未命中并进入加载路径的调用；
+        设计逻辑：`misses` 统计本地未命中并进入共享读路径的调用；
+        leader 的二级命中不计 `misses`，只计 `remote_hits` 与 `hits`；
         `loads` 只统计实际执行 loader 的 leader，二者之差即单飞合并的次数.
         """
         remote_ttl = self._remote_ttl if ttl is None else _require_positive_seconds("ttl", ttl)
-        deadline = time.monotonic() + self._load_timeout
-        with self._condition:
-            generation = self._generation
-        found, value = self._local_get(key)
-        if found:
-            with self._condition:
-                self._local_hits += 1
-                self._hits += 1
-            return value
-        if self._remote is not None:
-            found, value = self._remote_read(key)
-            if found:
-                self._record_remote_hit(key, value, generation)
-                return value
-        leader = False
-        flight: _Flight
-        with self._condition:
-            # 读二级期间可能有其它线程完成加载并写回一级，这里再检查一次.
+        started_at = time.monotonic()
+        deadline = started_at + self._load_timeout
+        stale_retries = 0
+        while True:
             found, value = self._local_get(key)
             if found:
-                self._local_hits += 1
-                self._hits += 1
+                with self._condition:
+                    self._local_hits += 1
+                    self._hits += 1
                 return value
-            current = self._inflight.get(key)
-            if current is None:
-                self._wait_for_slot_locked(deadline)
+            leader = False
+            stale = False
+            flight: _Flight
+            with self._condition:
+                # 检查与登记之间可能有其它线程完成加载并写回一级，这里再检查一次.
                 found, value = self._local_get(key)
                 if found:
                     self._local_hits += 1
                     self._hits += 1
                     return value
                 current = self._inflight.get(key)
-            if current is None:
-                flight = _Flight()
-                self._inflight[key] = flight
-                self._misses += 1
-                self._loads += 1
-                leader = True
-            else:
-                flight = current
-                self._misses += 1
-                self._singleflight_waits += 1
-        if not leader:
+                if current is None:
+                    self._wait_for_slot_locked(deadline, started_at)
+                    found, value = self._local_get(key)
+                    if found:
+                        self._local_hits += 1
+                        self._hits += 1
+                        return value
+                    current = self._inflight.get(key)
+                if current is None:
+                    flight = _Flight()
+                    # 失效窗口内新建的加载其远程读可能早于删除，结果不得回填.
+                    if key in self._invalidating_keys:
+                        flight.accept_backfill = False
+                    self._inflight[key] = flight
+                    leader = True
+                else:
+                    flight = current
+                    # 失效之后开始的调用不能加入失效前创建的 flight，否则会拿到旧值；
+                    # 先等旧 flight 结束，再重新走一遍读路径.
+                    stale = not current.accept_backfill
+                    self._misses += 1
+                    self._singleflight_waits += 1
+            if leader:
+                return self._run_leader(key, loader, remote_ttl, flight)
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not flight.event.wait(remaining):
                 with self._condition:
                     self._rejected += 1
                 raise self._timeout_error()
+            if stale:
+                stale_retries += 1
+                if stale_retries > _MAX_STALE_FLIGHT_RETRIES:
+                    with self._condition:
+                        self._rejected += 1
+                    raise self._timeout_error()
+                continue
             if flight.aborted:
                 raise RuntimeError("tiered cache load was aborted by the leader") from None
             if flight.error is not None:
                 raise flight.error
             return flight.value
+
+    def _run_leader(
+        self,
+        key: str,
+        loader: _Loader,
+        remote_ttl: float,
+        flight: _Flight,
+    ) -> bytes | None:
+        """作为 leader 执行共享读路径：先读二级，未命中再执行 loader.
+
+        参数：`key` 是缓存键；`loader` 是回源函数；`remote_ttl` 是二级写入的
+        过期秒数；`flight` 是已登记的共享状态.
+        返回：二级命中值或 loader 的返回值.
+        原因：把二级读取并入 leader，使并发缺失只产生一次远端读；
+        错误只共享 `Exception`，控制流中断（取消/KeyboardInterrupt 等）
+        用 aborted 标记，避免把中断传播给无关等待线程.
+        """
+        if self._remote is not None:
+            try:
+                found, value = self._remote_read(key)
+            except BaseException as err:
+                if isinstance(err, Exception):
+                    self._finish_error(key, flight, err)
+                else:
+                    self._finish_abort(key, flight)
+                raise
+            if found:
+                self._record_remote_hit(key, value, flight)
+                self._finish_value(key, flight, value)
+                return value
+        with self._condition:
+            self._misses += 1
+            self._loads += 1
         try:
             result = loader(key)
         except BaseException as err:
@@ -255,7 +398,7 @@ class TieredCache:
                 self._finish_abort(key, flight)
             raise
         try:
-            self._cache_loader_result(key, result, remote_ttl, generation)
+            self._cache_loader_result(key, result, remote_ttl, flight)
         except BaseException as err:
             if isinstance(err, Exception):
                 self._finish_error(key, flight, err)
@@ -268,12 +411,20 @@ class TieredCache:
     def invalidate(self, *keys: str) -> None:
         """同时让一级与二级缓存失效.
 
-        设计逻辑：一级没有单键删除接口，这里写入一个逻辑上立即过期的占位条目；
-        读取时会把它当作未命中，后续 loader 会覆盖它.
-        二级删除失败按 `on_remote_error` 处理；`fallback` 模式计数后继续，
-        `raise` 模式抛出原始异常，但本地占位已经生效.
-        失效推进会作废此前开始的远程读与 loader 回填，避免旧值重新进入缓存.
-        代数按实例全局计数，因此任一 key 的失效都会使其它 key 的并发回填保守地跳过.
+        设计逻辑：一级直接删除条目；二级删除失败按 `on_remote_error` 处理，
+        `fallback` 模式计数后继续，`raise` 模式抛出原始异常，但本地条目已删除.
+        失效只作用于给定 key：窗口期间把该 key 登记进 `_invalidating_keys`，
+        并把当前 flight 与窗口内新建的 flight 都标记为不可回填，因此失效前
+        开始的远程读/loader 结果不会重新进入缓存，而其它 key 的并发回填完全
+        不受影响——不存实例级失效代数.
+        删除而不是写逻辑过期占位，避免 `TTLCache(ttl=None)` 时占位条目永久残留.
+        写锁按 key 获取并统一按字典序加锁：只有同一 key 的回填/删除互相等待，
+        不同 key 的远程删除可以并行；多 key 失效不会与单 key 回填形成环路.
+
+        Note:
+            失效不是读屏障：与 `invalidate()` 并发、未等其返回的读仍可能拿到
+            失效前的值；保证的是失效返回后开始的新读不会命中旧值，
+            且旧值不会被重新写回任何一层缓存.
 
         Args:
             *keys (str): 待失效的键；空参数直接返回.
@@ -286,18 +437,53 @@ class TieredCache:
         """
         if not keys:
             return
-        with self._condition:
-            self._generation += 1
-        with self._mutation_lock:
-            tombstone = _LocalEntry(-math.inf, _CACHED_NONE)
-            for key in keys:
-                self._local.set(key, tombstone)
-            if self._remote is None:
-                return
+        with self._key_locks.held(keys):
             try:
-                self._remote.delete(list(keys))
-            except Exception as err:  # noqa: BLE001 - 远程失败交给统一策略处理
-                self._handle_remote_error("DEL", err)
+                self._begin_invalidation_locked(keys)
+                for key in keys:
+                    self._local.delete(key)
+                remote = self._remote
+                if remote is not None:
+                    try:
+                        remote.delete(list(keys))
+                    except Exception as err:  # noqa: BLE001 - 远程失败交给统一策略处理
+                        self._handle_remote_error("DEL", err)
+            finally:
+                self._end_invalidation_locked(keys)
+
+    def _begin_invalidation_locked(self, keys: tuple[str, ...]) -> None:
+        """登记失效窗口并作废已有 flight；调用方必须持有这些 key 的锁.
+
+        Args:
+            keys (tuple[str, ...]): 已加锁的 key 集合.
+
+        Returns:
+            None: 无返回值.
+
+        设计逻辑：窗口登记与 flight 标记在条件变量内原子完成；此后新建的 flight
+        会在登记时看到窗口并自带不可回填标记，因此不依赖窗口结束后再补一次标记.
+        """
+        with self._condition:
+            for key in keys:
+                self._invalidating_keys.add(key)
+                flight = self._inflight.get(key)
+                if flight is not None:
+                    flight.accept_backfill = False
+
+    def _end_invalidation_locked(self, keys: tuple[str, ...]) -> None:
+        """结束失效窗口；调用方必须持有这些 key 的锁.
+
+        Args:
+            keys (tuple[str, ...]): 已加锁的 key 集合.
+
+        Returns:
+            None: 无返回值.
+
+        设计逻辑：窗口结束之后新建的 flight 才允许回填；窗口内开始的远程读
+        无论何时完成都已被标记，不会把删除前的旧值写回.
+        """
+        with self._condition:
+            self._invalidating_keys.difference_update(keys)
 
     def stats(self) -> CacheStats:
         """返回当前统计快照.
@@ -320,22 +506,31 @@ class TieredCache:
                 rejected=self._rejected,
                 fallbacks=self._fallbacks,
                 in_flight=len(self._inflight),
+                abandoned_loads=self._abandoned_loads,
             )
 
-    def _record_remote_hit(self, key: str, value: bytes | None, generation: int) -> None:
+    def _record_remote_hit(
+        self,
+        key: str,
+        value: bytes | None,
+        flight: _Flight,
+    ) -> None:
         """统计远程命中，并仅在读取未跨越失效时回填一级.
 
         Args:
             key (str): 缓存键.
             value (bytes | None): 远程返回值，可能为缓存的 None.
-            generation (int): 本次读取开始时的失效代数.
+            flight (_Flight): 本次共享读的登记；被放弃或失效的加载不再回填.
 
         Returns:
             None: 无返回值.
+
+        设计逻辑：远程值可以返回给并发调用，但只有 flight 仍允许回填时才写一级.
+        这里只写本地，检查与写入在条件变量内原子完成：失效窗口的登记也在条件
+        变量内，因此不会与回填交错；不占 key 锁，读不会被慢速远程删除阻塞.
         """
         with self._condition:
-            # 旧结果可以返回给并发调用，但不能在失效完成后重新污染一级缓存.
-            if generation == self._generation:
+            if flight.accept_backfill and not flight.abandoned:
                 self._local_set(key, value)
             self._remote_hits += 1
             self._hits += 1
@@ -345,27 +540,30 @@ class TieredCache:
         key: str,
         value: bytes | None,
         ttl: float,
-        generation: int,
+        flight: _Flight,
     ) -> None:
-        """在失效代数未变化时回填 loader 结果.
+        """在 flight 仍允许回填时写入 loader 结果.
 
         Args:
             key (str): 缓存键.
             value (bytes | None): loader 返回值.
             ttl (float): 二级缓存过期秒数.
-            generation (int): loader 发起时的失效代数.
+            flight (_Flight): 本次共享加载的登记；被放弃或失效的加载不再回填.
 
         Returns:
             None: 无返回值.
 
-        设计逻辑：回填与远程删除共用写锁，防止旧 loader 在 invalidate 删除后重新写回；
-        条件锁内同时检查代数与写一级，避免检查和使用之间发生失效.
+        设计逻辑：回填与远程删除按 key 共用写锁，防止旧 loader 在 invalidate
+        删除后重新写回，同时不同 key 的远程写可以并行；
+        失效窗口在 flight 创建时已登记，这里的标记检查与一级写入仍在同一临界区
+        完成，远程写保持在条件锁外.
         """
         if value is None and not self._cache_none:
             return
-        with self._mutation_lock:
+        with self._key_locks.held((key,)):
             with self._condition:
-                cache_result = generation == self._generation
+                # 已失效的 flight 不得复活旧值；被放弃的加载迟到结果不能覆盖新值.
+                cache_result = flight.accept_backfill and not flight.abandoned
                 if cache_result:
                     self._local_set(key, value)
             if cache_result:
@@ -383,12 +581,15 @@ class TieredCache:
 
         设计逻辑：`TTLCache.get` 的命中标记只覆盖它自身的 TTL；
         包装条目再检查 `expires_at`，从而让更短的 `local_ttl` 也能生效.
+        逻辑过期时顺手物理删除该条目：`TTLCache(ttl=None)` 下过期项不会被
+        `TTLCache` 自己清理，不删除会让从未再次命中的 key 永久占用内存.
         """
 
         hit, entry = self._local.get(key)
         if not hit or not isinstance(entry, _LocalEntry):
             return False, None
         if entry.expires_at <= time.monotonic():
+            self._local.delete(key)
             return False, None
         if isinstance(entry.value, _CachedNone):
             return True, None
@@ -491,30 +692,69 @@ class TieredCache:
             raise error
         logger.warning("tiered cache remote %s failed; falling back (%s)", operation, type(error).__name__)
 
-    def _wait_for_slot_locked(self, deadline: float) -> None:
+    def _wait_for_slot_locked(self, deadline: float, started_at: float) -> None:
         """在条件变量内等待一个在途加载名额.
 
         Args:
             deadline (float): 本次调用的等待截止单调时间.
+            started_at (float): 本次调用开始等待名额的单调时间，用于识别挂死加载.
 
         Returns:
             None: 拿到名额后返回.
 
         Raises:
-            TimeoutError: 截止时间前仍没有空闲名额.
+            TimeoutError: 截止时间前仍没有空闲名额，且没有可回收的挂死加载.
 
         设计逻辑：调用方必须已持有 `self._condition`；
         `Condition.wait` 会释放锁，因此等待期间其它线程可以完成加载并唤醒这里.
-        超时同时计入 `misses` 与 `rejected`，因为该调用确实两级都未命中.
+        等待超时后放弃一个在本次等待开始前就已登记的挂死加载并重试：
+        挂死 loader 不能永久占满名额，而等待期间新启动的加载不受牵连.
         """
-
         while len(self._inflight) >= self._max_inflight:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                self._misses += 1
-                self._rejected += 1
-                raise self._timeout_error()
+                if not self._abandon_hung_locked(started_at):
+                    self._misses += 1
+                    self._rejected += 1
+                    raise self._timeout_error()
+                # 腾出的名额可能被其它等待者先抢到，交给循环重新检查.
+                self._condition.notify_all()
+                continue
             self._condition.wait(remaining)
+
+    def _abandon_hung_locked(self, started_at: float) -> bool:
+        """放弃一个在等待者开始等名额之前就已登记的最老在途加载.
+
+        Args:
+            started_at (float): 等待者在本次调用中开始等待名额的单调时间.
+
+        Returns:
+            bool: 成功放弃并腾出名额时为 `True`；没有可放弃的加载时为 `False`.
+
+        设计逻辑：等待者已经耗尽了完整的 `load_timeout`，因此在其开始等待前
+        就存在的加载必然已运行至少 `load_timeout`，可以判定为挂死；用开始时间
+        而不是“当前时间减登记时间”比较，避免超时瞬间的时钟粒度让边界判断抖动.
+        等待期间新登记的加载不参与放弃，正常但较慢的加载仍受原有超时契约保护.
+        放弃只释放名额、不中断挂死 loader 本身（同步无法安全终止线程），
+        因此实际并发可能短暂超过 `max_inflight`；其迟到结果不再回填缓存，
+        防止覆盖新加载写入的值.
+        """
+        oldest_key: str | None = None
+        oldest_at = math.inf
+        for key, flight in self._inflight.items():
+            if flight.created_at <= started_at and flight.created_at < oldest_at:
+                oldest_key = key
+                oldest_at = flight.created_at
+        if oldest_key is None:
+            return False
+        flight = self._inflight.pop(oldest_key)
+        flight.abandoned = True
+        self._abandoned_loads += 1
+        logger.warning(
+            "tiered cache load for %r exceeded load_timeout; abandoning in-flight load",
+            oldest_key,
+        )
+        return True
 
     def _finish_value(self, key: str, flight: _Flight, value: bytes | None) -> None:
         """发布成功结果并移除在途登记.

@@ -63,6 +63,60 @@ def test_token_bucket_allows_burst_then_reports_wait(monkeypatch: pytest.MonkeyP
     assert bucket.acquire() == 0.0
 
 
+def test_ttlcache_sweep_removes_expired_entries_incrementally(monkeypatch: pytest.MonkeyPatch) -> None:
+    """过期清扫只处理过期条目，不触碰未过期部分，过期顺序表与数据表保持同步."""
+    now = [0.0]
+    monkeypatch.setattr("omniutils.infra.cache.time.monotonic", lambda: now[0])
+    cache: TTLCache = TTLCache(maxsize=None, ttl=10)
+    for index in range(100):
+        cache.set(index, index)
+    now[0] = 5.0
+    for index in range(100, 200):
+        cache.set(index, index)
+    now[0] = 12.0
+    for index in range(200, 300):
+        cache.set(index, index)
+    assert all(index not in cache._data for index in range(100))
+    assert all(index in cache._data for index in range(100, 300))
+    assert len(cache._expiry) == len(cache._data)
+
+
+def test_ttlcache_overwrite_replaces_expiry_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同一 key 覆盖写入后按新过期时刻存活，旧记录不会误删新条目."""
+    now = [0.0]
+    monkeypatch.setattr("omniutils.infra.cache.time.monotonic", lambda: now[0])
+    cache: TTLCache = TTLCache(maxsize=None, ttl=10)
+    cache.set("k", 1)
+    now[0] = 6.0
+    cache.set("k", 2)
+    now[0] = 11.0
+    for index in range(64):
+        cache.set(("f", index), index)
+    assert cache.get("k") == (True, 2)
+    assert len(cache._expiry) == len(cache._data)
+
+
+def test_ttlcache_expiry_table_tracks_delete_eviction_and_clear(monkeypatch: pytest.MonkeyPatch) -> None:
+    """delete、LRU 淘汰与 clear 同步清理过期顺序表，不残留记录."""
+    now = [0.0]
+    monkeypatch.setattr("omniutils.infra.cache.time.monotonic", lambda: now[0])
+    cache: TTLCache = TTLCache(maxsize=2, ttl=10)
+    cache.set("a", 1)
+    cache.set("b", 2)
+    assert cache.delete("a") is True
+    assert "a" not in cache._expiry
+    cache.set("c", 3)
+    cache.set("d", 4)
+    assert "b" not in cache._expiry
+    assert len(cache._expiry) == len(cache._data) == 2
+    now[0] = 11.0
+    assert cache.get("c") == (False, None)
+    assert "c" not in cache._expiry
+    cache.clear()
+    assert cache._expiry == {}
+    assert cache._data == {}
+
+
 def test_ttlcache_rejects_invalid_bounds() -> None:
     """容量与 TTL 的非法取值在构造期拒绝."""
     with pytest.raises(ValueError):

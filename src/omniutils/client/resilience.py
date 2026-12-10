@@ -25,21 +25,51 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Final
 
 from omniutils.client.errors import (
     ClientCircuitOpenError,
     ClientConfigError,
     ClientConnectionError,
     ClientPoolExhaustedError,
+    ClientResponseError,
     ClientStateError,
     ClientTimeoutError,
 )
+from omniutils.infra._fork import register_fork_reset
 from omniutils.utils.log_safety import escape_log_text
 
 # 默认参与重试与熔断失败计数的异常集合.
 # 只包含连接与超时：它们可能由瞬时网络抖动引起，重试有意义，也能反映后端健康.
 DEFAULT_RETRY_ON: tuple[type[BaseException], ...] = (ClientConnectionError, ClientTimeoutError)
+
+# 429 表示后端过载：`ClientResponseError` 里只有它按后端失败计数.
+_TOO_MANY_REQUESTS: Final[int] = 429
+
+
+class _GuardOutcome:
+    """`guard()` 体内可选的显式结果标记.
+
+    设计逻辑：正常退出默认记成功；后端以响应形式报告失败（例如
+    `raise_for_status=False` 返回的 5xx）时，调用方在体内调用
+    `mark_failure()`，退出时按失败记账，而不需要伪造并吞掉异常.
+    """
+
+    __slots__ = ("failed",)
+
+    def __init__(self) -> None:
+        self.failed = False
+
+    def mark_failure(self) -> None:
+        """把本次逻辑调用标记为后端失败.
+
+        Returns:
+            None: 无返回值.
+
+        设计逻辑：只改本地标记，实际记账在 `guard()` 正常退出时统一完成，
+        与异常路径共享同一张世代票据，跨状态迁移的在途调用仍会被忽略.
+        """
+        self.failed = True
 
 
 @dataclass(frozen=True)
@@ -232,6 +262,20 @@ class CircuitBreaker:
         # 状态世代：每次迁移自增，`before_call()` 发放的票据携带当时的世代.
         # 在途调用可能跨越状态迁移，旧世代的结果不能参与新状态的计数.
         self._epoch = 0
+        register_fork_reset(self)
+
+    def _reset_after_fork(self) -> None:
+        """fork 后在子进程里重建锁并释放继承的半开探测名额.
+
+        Returns:
+            None: 无返回值.
+
+        设计逻辑：父进程线程持有的锁不会随 fork 进入子进程，继续使用会永久阻塞；
+        父进程在途的半开探测也不会返回，保留名额会让子进程再也无法探测，
+        因此把名额清零并保留累计状态与当前熔断状态.
+        """
+        self._lock = threading.Lock()
+        self._half_open_calls = 0
 
     @property
     def state(self) -> CircuitState:
@@ -404,26 +448,35 @@ class CircuitBreaker:
             self._say("info", "circuit breaker closed: %s", self._name)
 
     @contextmanager
-    def guard(self, *, failure_on: tuple[type[BaseException], ...] = DEFAULT_RETRY_ON) -> Iterator[None]:
+    def guard(self, *, failure_on: tuple[type[BaseException], ...] = DEFAULT_RETRY_ON) -> Iterator[_GuardOutcome]:
         """同步调用的熔断上下文.
 
         只有 `failure_on` 里的异常计为后端失败.
-        其余业务异常说明后端已经响应，按成功处理并原样抛出.
+        其余业务异常说明后端已经响应，按成功处理并原样抛出；
+        其中 `ClientResponseError` 例外：429 表示后端过载，按失败计.
         调用方参数/状态错误不改变计数.
         `KeyboardInterrupt` / `SystemExit` / 取消只释放半开名额.
+        正常退出时若体内调用过 `mark_failure()`，同样按失败记账.
 
         Args:
             failure_on (tuple[type[BaseException], ...], optional): 计入失败的异常类型.
+
+        Yields:
+            _GuardOutcome: 可选的结果标记；返回的 5xx（如关闭
+                `raise_for_status` 时）应调用 `mark_failure()`.
 
         Raises:
             ClientCircuitOpenError: 熔断打开.
 
         设计逻辑：异常分类顺序刻意把 `ClientPoolExhaustedError` 放在 `failure_on` 之前，
         因为它同时是超时子类；按“本地资源压力”处理后，熔断器不会被本机排队误触.
+        `ClientResponseError` 分支必须放在 `failure_on` 之后，因为
+        `ClientServerError`（5xx）是它的子类，必须先把 5xx 归入失败.
         """
         ticket = self.before_call()
+        outcome = _GuardOutcome()
         try:
-            yield
+            yield outcome
         except ClientPoolExhaustedError:
             # 本地池压力：不是后端结果，释放半开名额但不动计数（它同时是 Timeout 子类，
             # 必须排在 failure_on 之前）.
@@ -431,6 +484,14 @@ class CircuitBreaker:
             raise
         except failure_on:
             self.record_failure(ticket)
+            raise
+        except ClientResponseError as err:
+            # 普通 4xx 说明后端已响应，不计失败；429 表示后端过载，按失败计，
+            # 避免限流风暴被成功计数掩盖.
+            if err.status_code == _TOO_MANY_REQUESTS:
+                self.record_failure(ticket)
+            else:
+                self.record_success(ticket)
             raise
         except (ClientConfigError, ClientStateError, ClientCircuitOpenError):
             # 调用方参数/状态错误或嵌套探测被拒：不是后端结果，释放名额但不动计数.
@@ -443,16 +504,23 @@ class CircuitBreaker:
             self.record_abandoned(ticket)
             raise
         else:
-            self.record_success(ticket)
+            if outcome.failed:
+                self.record_failure(ticket)
+            else:
+                self.record_success(ticket)
 
     @asynccontextmanager
     async def async_guard(
         self, *, failure_on: tuple[type[BaseException], ...] = DEFAULT_RETRY_ON
-    ) -> AsyncIterator[None]:
+    ) -> AsyncIterator[_GuardOutcome]:
         """异步调用的熔断上下文，语义与 `guard()` 相同.
 
         Args:
             failure_on (tuple[type[BaseException], ...], optional): 计入失败的异常类型.
+
+        Yields:
+            _GuardOutcome: 可选的结果标记；返回的 5xx（如关闭
+                `raise_for_status` 时）应调用 `mark_failure()`.
 
         Raises:
             ClientCircuitOpenError: 熔断打开.
@@ -461,8 +529,9 @@ class CircuitBreaker:
         这样两种客户端共享同一套计数语义，不会因同步/异步实现分叉.
         """
         ticket = self.before_call()
+        outcome = _GuardOutcome()
         try:
-            yield
+            yield outcome
         except ClientPoolExhaustedError:
             # 本地池压力：不是后端结果，释放半开名额但不动计数（它同时是 Timeout 子类，
             # 必须排在 failure_on 之前）.
@@ -470,6 +539,14 @@ class CircuitBreaker:
             raise
         except failure_on:
             self.record_failure(ticket)
+            raise
+        except ClientResponseError as err:
+            # 普通 4xx 说明后端已响应，不计失败；429 表示后端过载，按失败计，
+            # 避免限流风暴被成功计数掩盖.
+            if err.status_code == _TOO_MANY_REQUESTS:
+                self.record_failure(ticket)
+            else:
+                self.record_success(ticket)
             raise
         except (ClientConfigError, ClientStateError, ClientCircuitOpenError):
             self.record_abandoned(ticket)
@@ -481,7 +558,10 @@ class CircuitBreaker:
             self.record_abandoned(ticket)
             raise
         else:
-            self.record_success(ticket)
+            if outcome.failed:
+                self.record_failure(ticket)
+            else:
+                self.record_success(ticket)
 
     def _open_locked(self) -> None:
         """置为打开状态，调用方必须已持有锁.

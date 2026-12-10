@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 from typing import Any, cast
 
@@ -196,10 +195,17 @@ class _AiomysqlBackend(_AsyncBackend):
             # 关闭后再归还，下一次 acquire 的 ping(reconnect=True) 会重建该连接.
             await _close_quiet_async(conn)
             if pool is not None:
-                with contextlib.suppress(Exception):  # 池已关闭或重复归还时不影响主流程
+                try:
                     result = pool.release(conn)
                     if inspect.isawaitable(result):
                         await result
+                except Exception as err:  # noqa: BLE001 - 归还失败不能覆盖主流程异常
+                    # 池已关闭或重复归还时槽位无法回收：记录类型而不是静默吞掉，
+                    # 便于通过日志发现容量泄漏；异常文本可能含 DSN，不写原文.
+                    self._logger.warning(
+                        "aiomysql pool release failed after closing broken connection (%s)",
+                        type(err).__name__,
+                    )
             return
         if pool is None:
             await _close_quiet_async(conn)
@@ -362,8 +368,9 @@ class _QueueAsyncBackend(_AsyncBackend):
         try:
             conn = await self._connect()
         except BaseException:
-            async with self._lock:
-                self._created -= 1
+            # 回收槽位不能等待池锁：取消发生在等待锁时会让 `_created` 永久泄漏.
+            # 与 `_discard_detached` 相同，只在事件循环线程内同步修改计数.
+            self._created -= 1
             self._wake.set()
             raise
         try:

@@ -11,7 +11,8 @@ from __future__ import annotations
 import inspect
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any, Self, cast
 
 from omniutils.client.errors import (
@@ -56,7 +57,9 @@ class RmqClient(SyncClientRegistry, _RmqShared):
     pika 的 `BlockingConnection` 绑定线程，因此连接与 channel 存放在
     `threading.local` 中，同一实例可被多个线程分别使用，彼此不共享 socket.
     这样线程池中的每个工作线程都有自己的连接，避免跨线程操作驱动；
-    代价是连接数随并发线程数增长，调用方需在线程退出前调用 `close_current()`.
+    连接归创建线程所有：推荐用 `connection()` 上下文管理器或 `close_current()`
+    在离开线程前释放. 线程退出而未关闭时，连接在下一次新连接登记或 `close()`
+    时被回收——没有后台轮询线程，泄漏窗口有界且行为可预期.
 
     连接复用、重试、熔断与指标都通过内部 `_run` / `_observed` 统一处理，
     公开方法只描述业务语义与失败契约.
@@ -73,11 +76,11 @@ class RmqClient(SyncClientRegistry, _RmqShared):
             logger (Any, optional): 注入的 logger；None 时按类名创建，便于按模块过滤.
 
         设计逻辑：`threading.local` 保证每个线程独立的连接；`_connections` 记录
-        连接与创建线程的映射，供 `close()` 判断能否把关闭回调投递回原线程.
+        连接与创建线程的映射，供新连接登记与 `close()` 清扫已退出线程的连接.
         """
         super().__init__(meta, logger=logger)
         self._local = threading.local()
-        # 连接 -> 创建它的线程；用于关闭时判断拥有者是否还能处理回调.
+        # 连接 -> 创建它的线程；用于登记时清扫与关闭时判断拥有者是否还能处理回调.
         self._connections: dict[Any, threading.Thread] = {}
         self._conn_lock = threading.Lock()
         self._closed = False
@@ -180,10 +183,38 @@ class RmqClient(SyncClientRegistry, _RmqShared):
             if self.closed:
                 _close_quiet(conn)
                 raise ClientStateError("RmqClient is closed")
+            gone = self._sweep_dead_owners_locked()
             self._connections[conn] = threading.current_thread()
+        for stale, owner in gone:
+            # 拥有者线程已经退出，连接不可能再被驱动；未确认消息由 broker 重投.
+            _close_connection_quiet(stale, own_thread=False, owner_alive=False)
+            self._logger.debug(
+                "closed RabbitMQ connection left by exited thread %r without close_current()",
+                owner.name,
+            )
         self._local.conn = conn
         self._local.channel = None
         return conn
+
+    def _sweep_dead_owners_locked(self) -> list[tuple[Any, threading.Thread]]:
+        """摘除创建线程已经退出的连接；调用方必须持有 `_conn_lock`.
+
+        Returns:
+            list[tuple[Any, threading.Thread]]: 待关闭的（连接，原线程）对；
+            真正的 close 必须在锁外执行.
+
+        设计逻辑：pika 的 `BlockingConnection` 只能由创建线程驱动，线程退出后
+        没有线程会再处理它；登记新连接时顺带清扫，维护动作只发生在会新增连接的
+        路径上，不需要后台轮询线程. 拥有者已退出的连接不可能正在执行 ack/nack，
+        直接关闭不会切断进行中的确认.
+        """
+        current = threading.current_thread()
+        gone = [
+            (conn, owner) for conn, owner in self._connections.items() if owner is not current and not owner.is_alive()
+        ]
+        for conn, _ in gone:
+            del self._connections[conn]
+        return gone
 
     def _channel(self) -> Any:
         conn = self._conn()
@@ -658,20 +689,26 @@ class RmqClient(SyncClientRegistry, _RmqShared):
                 raise mapped from err
 
     def ping(self) -> bool:
-        """检查连接是否可用.
+        """检查连接与当前线程 channel 是否可用.
 
-        会顺便驱动 pika 处理一次待处理事件；已关闭或已损坏的连接返回 False 而不抛异常，
-        便于健康检查批量执行.
+        会顺便驱动 pika 处理一次待处理事件；已关闭或已损坏的连接/channel 返回
+        False 而不抛异常，便于健康检查批量执行.
 
         Returns:
-            bool: 连接打开且能处理事件时返回 True.
+            bool: 连接打开、事件可处理且当前 channel 未关闭时返回 True.
 
-        设计逻辑：探测失败时重置当前线程连接，下一次操作会重新建连；
+        设计逻辑：连接还能处理事件不代表可以发布/消费，channel 可能已被服务端关闭；
+        因此事件处理后再检查一次 channel，失败时重置当前线程连接，
+        下一次操作会重新建连.
         把异常吞成 False 是为了让注册表的 `health_all()` 能继续检查其它名称.
         """
         try:
             conn = self._conn()
             conn.process_data_events(time_limit=0)
+            channel = getattr(self._local, "channel", None)
+            if channel is not None and not channel.is_open:
+                self._reset_current()
+                return False
             return True
         except ClientError:
             return False
@@ -697,8 +734,8 @@ class RmqClient(SyncClientRegistry, _RmqShared):
         """关闭当前线程的连接与 channel，不影响其它线程.
 
         线程池会回收空闲线程；线程本地的 pika 连接不会随之自动关闭，
-        长期运行会累积 broker 连接.
-        在线程退出前调用本方法可主动释放.
+        长期运行会累积 broker 连接. 在线程退出前调用本方法可以及时释放；
+        线程退出而未关闭时，连接会在下一次新连接登记或 `close()` 时被回收.
 
         Returns:
             None: 无返回值.
@@ -712,6 +749,28 @@ class RmqClient(SyncClientRegistry, _RmqShared):
             return
         self._reset_current()
 
+    @contextmanager
+    def connection(self) -> Iterator[Self]:
+        """在上下文内使用当前线程的连接，退出时只关闭本线程连接.
+
+        Yields:
+            Self: 已完成 `start()` 的客户端自身.
+
+        Raises:
+            ClientStateError: 客户端已关闭.
+            ClientConfigError: 缺少 pika 依赖或连接参数非法.
+            ClientConnectionError: 建立连接或 channel 失败.
+            ClientTimeoutError: 建连超时.
+
+        设计逻辑：连接归创建它的线程所有；上下文管理器把这一契约变成可组合的
+        写法，退出（含异常路径）时只关闭本线程连接，其它线程不受影响.
+        """
+        self.start()
+        try:
+            yield self
+        finally:
+            self.close_current()
+
     def close(self) -> None:
         """关闭本客户端创建的连接，可重复调用.
 
@@ -719,7 +778,7 @@ class RmqClient(SyncClientRegistry, _RmqShared):
         其它线程的连接在拥有者仍然存活时通过 `add_callback_threadsafe` 投递回它的
         ioloop；拥有者已退出、驱动不支持投递或投递失败时直接关闭.
         投递到存活线程的连接只会在该线程继续处理事件时真正关闭，
-        因此每个使用连接的线程应在结束前自行调用 `close()`.
+        因此每个使用连接的线程应在结束前调用 `connection()` 或 `close_current()`.
         关闭异常不向外传播.
         在 fork 子进程里只丢弃引用，且不先获取锁：锁可能被父进程的其它线程持有.
 

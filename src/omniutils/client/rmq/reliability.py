@@ -40,13 +40,15 @@ from omniutils.client.errors import ClientConfigError, ClientOperationError
 from omniutils.client.meta import require_bool, require_int, require_number, require_text
 from omniutils.client.rmq.meta import RmqMessage
 from omniutils.infra.cache import TTLCache
+from omniutils.utils.callables import is_await_fun
 
 _MAX_SEEN_TTL_SECONDS = 30 * 86_400
 _MAX_SEEN_KEY_LENGTH = 512
 _MAX_SEEN_ENTRIES = 1_000_000
 _MAX_SEEN_OWNERS = 1024
-_MAX_QUEUE_NAME_LENGTH = 255
+_MAX_QUEUE_NAME_BYTES = 255
 _MAX_RETRY_HEADER_LENGTH = 128
+_MAX_RETRY_HEADER_BYTES = 255
 _MAX_RETRIES = 100
 _MAX_RETRY_DELAY_SECONDS = 86_400.0
 
@@ -410,7 +412,8 @@ class IdempotentHandler:
         """初始化同步幂等包装器.
 
         Args:
-            handler (Callable[[RmqMessage], Any]): 业务处理函数.
+            handler (Callable[[RmqMessage], Any]): 业务处理函数；必须是同步函数，
+                协程 handler 请使用 `AsyncIdempotentHandler`.
             key (Callable[[RmqMessage], str | None]): 从消息提取去重键；返回 `None`
                 表示该消息不参与去重.
             store (SeenStore): 去重存储，例如 `MemorySeenStore` 或 `RedisSeenStore`.
@@ -423,6 +426,12 @@ class IdempotentHandler:
         """
         if not callable(handler):
             raise ClientConfigError("IdempotentHandler.handler must be callable")
+        if is_await_fun(handler):
+            # 同步包装器无法 await：协程体的异常会在包装器返回之后才出现，
+            # 届时去重标记已无法撤销，重投消息会被静默当作重复而 ack 掉.
+            raise ClientConfigError(
+                "IdempotentHandler handler must be synchronous; use AsyncIdempotentHandler for coroutine handlers"
+            )
         if not callable(key):
             raise ClientConfigError("IdempotentHandler.key must be callable")
         if not callable(getattr(store, "add_once", None)):
@@ -465,10 +474,19 @@ class IdempotentHandler:
                 raise DuplicateMessageError(f"duplicate message within ttl: key_digest={_key_digest(text)}")
             return None
         try:
-            return self._handler(message)
+            result = self._handler(message)
         except BaseException:
             _discard_seen(self._store, text)
             raise
+        if inspect.isawaitable(result):
+            # 普通函数也可能返回 awaitable：同步执行到这里就会把未等待的对象交出去，
+            # 协程体的异常发生在包装器返回之后，去重标记无法撤销.
+            # 发现后立即撤销标记并报配置错误，避免重投被误判为重复而静默 ack.
+            _discard_seen(self._store, text)
+            if inspect.iscoroutine(result):
+                result.close()
+            raise ClientConfigError("IdempotentHandler handler returned an awaitable; use AsyncIdempotentHandler")
+        return result
 
 
 class AsyncIdempotentHandler:
@@ -654,11 +672,13 @@ def _validate_queue_name(name: str, where: str) -> str:
         str: 原队列名.
 
     Raises:
-        ClientConfigError: 为空、含控制字符或超过 255 字符.
+        ClientConfigError: 为空、含控制字符或 UTF-8 字节数超过 255.
     """
     text = require_text(name, where)
-    if len(text) > _MAX_QUEUE_NAME_LENGTH:
-        raise ClientConfigError(f"{where} must be at most {_MAX_QUEUE_NAME_LENGTH} characters")
+    # AMQP shortstr 的上限按 UTF-8 字节计；按字符数校验会放过
+    # 多字节名称，直到 broker 或客户端其余入口才报错.
+    if len(text.encode("utf-8")) > _MAX_QUEUE_NAME_BYTES:
+        raise ClientConfigError(f"{where} must be at most {_MAX_QUEUE_NAME_BYTES} UTF-8 bytes")
     return text
 
 
@@ -677,6 +697,9 @@ def _validate_retry_header(header: str) -> str:
     text = require_text(header, "retry_header")
     if len(text) > _MAX_RETRY_HEADER_LENGTH:
         raise ClientConfigError(f"retry_header must be at most {_MAX_RETRY_HEADER_LENGTH} characters")
+    # 头名称同样按 AMQP shortstr 编码，多字节字符必须再按字节数守住上限.
+    if len(text.encode("utf-8")) > _MAX_RETRY_HEADER_BYTES:
+        raise ClientConfigError(f"retry_header must be at most {_MAX_RETRY_HEADER_BYTES} UTF-8 bytes")
     if text == "x-death":
         raise ClientConfigError("retry_header cannot reuse the broker-managed x-death header")
     return text

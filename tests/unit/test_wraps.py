@@ -433,6 +433,45 @@ def test_timeout_logs_real_timeout(caplog: pytest.LogCaptureFixture) -> None:
     assert any("timed out" in record.getMessage() for record in caplog.records)
 
 
+def test_catcher_escapes_exception_text(caplog: pytest.LogCaptureFixture) -> None:
+    """异常日志里的换行与控制字符被转义，不能伪造额外日志行."""
+    logger = logging.getLogger("test.wraps.catcher.injection")
+
+    @catcher(logger=logger)
+    def boom() -> None:
+        raise RuntimeError("bad\r\nforged: yes\x1b[31m")
+
+    with caplog.at_level(logging.ERROR, logger=logger.name):
+        assert boom() is None
+    messages = [record.getMessage() for record in caplog.records if record.name == logger.name]
+    assert len(messages) == 1
+    message = messages[0]
+    assert "\r" not in message
+    assert "\n" not in message
+    assert "\x1b" not in message
+    assert "\\r\\n" in message
+
+
+def test_retry_log_escapes_exception_text(caplog: pytest.LogCaptureFixture) -> None:
+    """重试日志里的换行被转义，异常文本里的伪造行不会进入日志."""
+    logger = logging.getLogger("test.wraps.retry.injection")
+    calls = 0
+
+    @retry(attempts=2, delay=0.0, exceptions=(RuntimeError,), logger=logger)
+    def boom() -> None:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("bad\r\nforged: yes")
+
+    with caplog.at_level(logging.WARNING, logger=logger.name), pytest.raises(RuntimeError):
+        boom()
+    assert calls == 2
+    messages = [record.getMessage() for record in caplog.records if record.name == logger.name]
+    assert messages
+    assert all("\r" not in message and "\n" not in message for message in messages)
+    assert any("\\r\\n" in message for message in messages)
+
+
 def test_aio_timeout_distinguishes_business_timeout_from_real_timeout(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

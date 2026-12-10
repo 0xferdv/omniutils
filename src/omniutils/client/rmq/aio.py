@@ -16,7 +16,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Final, Self
 
 from omniutils.client.errors import (
     ClientCircuitOpenError,
@@ -27,9 +27,9 @@ from omniutils.client.errors import (
     ClientStateError,
     ClientTimeoutError,
 )
-from omniutils.client.meta import require_int
+from omniutils.client.meta import require_bool, require_int
 from omniutils.client.registry import AsyncClientRegistry
-from omniutils.client.registry.helpers import _await_bounded, _DeadlineExceededError
+from omniutils.client.registry.helpers import _CLOSE_TIMEOUT, _await_bounded, _DeadlineExceededError
 from omniutils.client.retry_runner import run_async
 from omniutils.client.rmq.helpers import (
     _CONSUME_REGISTER_ATTEMPTS,
@@ -58,13 +58,8 @@ if TYPE_CHECKING:
     import aio_pika
 
 
-_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
-
-
-def _track_background_task(task: asyncio.Task[Any]) -> None:
-    """保留后台收尾任务的强引用，完成后移出集合."""
-    _BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_TASKS.discard)
+# 消费者看护间隔：broker 关闭 channel 后，纯消费者没有操作触发重建，需要低频自检.
+_WATCHDOG_INTERVAL: Final[float] = 5.0
 
 
 async def _bounded(awaitable: Awaitable[Any], timeout: float, operation: str) -> Any:  # noqa: ASYNC109
@@ -103,6 +98,11 @@ class _AsyncConsumer:
         prefetch (int): 该消费者的预取数量.
         requeue_on_error (bool): 处理失败是否重投.
         auto_declare (bool): 重建时是否重新声明队列.
+        durable (bool): 重新声明时使用的持久化标志；注册时已解析默认值.
+        exclusive (bool): 重新声明时是否排他.
+        auto_delete (bool): 重新声明时是否自动删除.
+        arguments (dict[str, Any] | None): 重新声明时使用的队列参数；
+            必须与首次声明一致，否则 broker 返回 406 PRECONDITION_FAILED.
         tag (str): 当前消费者标签；恢复后会更新.
         queue (Any): 当前消费者所属的队列对象.
     """
@@ -112,6 +112,10 @@ class _AsyncConsumer:
     prefetch: int
     requeue_on_error: bool
     auto_declare: bool
+    durable: bool = True
+    exclusive: bool = False
+    auto_delete: bool = False
+    arguments: dict[str, Any] | None = None
     tag: str = ""
     queue: Any = None
 
@@ -123,8 +127,10 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
     首次 `start()` 时记录 loop 与进程，跨 loop 或 fork 后复用会直接报
     `ClientStateError`.
 
-    后台没有自建消费任务：`consume()` 只注册回调并立即返回标签，
-    由 aio-pika 的 I/O 循环驱动回调；`aclose()` 统一取消消费者与连接.
+    后台不接手消息处理：`consume()` 只注册回调并立即返回标签，
+    由 aio-pika 的 I/O 循环驱动回调；注册消费者后会启动低频看护任务，
+    broker 关闭 channel 时兜底重建并恢复消费者；
+    `aclose()` 统一取消消费者、看护任务与连接.
     """
 
     def __init__(self, meta: RmqMeta, *, logger: Any = None) -> None:
@@ -149,6 +155,11 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pid: int | None = None
         self._started = False
+        # 消费者看护任务：有注册消费者时启动，`aclose()` 取消.
+        self._watchdog: asyncio.Task[None] | None = None
+        # 后台收尾任务：同步 handler 的线程任务与取消后的 ack/nack 结算任务；
+        # `aclose()` 关闭 channel 前会等待它们，避免消息只能等 broker 重投.
+        self._background: set[asyncio.Task[Any]] = set()
 
     @property
     def meta(self) -> RmqMeta:
@@ -276,7 +287,7 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
                 channel = await _bounded(self._open_channel(connection), self._meta.connection_timeout, "open channel")
                 self._channel = channel
                 self._started = True
-                await self._restore_consumers_locked(channel)
+                await self._restore_or_discard_locked(channel)
                 return channel
             if connection is not None:
                 self._connection = None
@@ -292,8 +303,70 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
             self._connection = connection
             self._channel = channel
             self._started = True
-            await self._restore_consumers_locked(channel)
+            await self._restore_or_discard_locked(channel)
             return channel
+
+    async def _restore_or_discard_locked(self, channel: Any) -> None:
+        """在新 channel 上恢复消费者；恢复被中断时丢弃该 channel.
+
+        参数：`channel` 是刚建立并已写入引用的 channel；调用方必须已持有 `_lock`.
+        恢复被取消或事件循环关停打断时，新 channel 上只有部分消费者；
+        看护任务只检查“channel 未关闭”，若把这种 channel 留在引用里，
+        剩余消费者将永远不会恢复，消息会在队列中持续积压.
+        因此中断时清空引用并尽力关闭该 channel（其上已恢复的消费者随之失效），
+        下一次操作或看护会整体重建并恢复所有注册.
+        """
+        try:
+            await self._restore_consumers_locked(channel)
+        except BaseException:
+            if self._channel is channel:
+                self._channel = None
+                self._started = False
+            # 清理是尽力而为：取消正在传播时，清理失败不能替换原始异常.
+            with contextlib.suppress(BaseException):
+                await _bounded(channel.close(), _CLOSE_TIMEOUT, "close channel")
+            raise
+
+    def _start_watchdog_locked(self) -> None:
+        """确保 channel 看护任务在运行；调用方必须已持有 `_lock`.
+
+        Returns:
+            None: 无返回值.
+
+        设计逻辑：只有注册了消费者才需要看护；任务在 channel 被 broker 关闭
+        而后续没有任何操作触发重建时兜底恢复，`aclose()` 负责取消.
+        """
+        if self._watchdog is None or self._watchdog.done():
+            self._watchdog = asyncio.create_task(self._channel_watchdog())
+
+    async def _channel_watchdog(self) -> None:
+        """低频检查 channel；被 broker 关闭时重建并恢复消费者.
+
+        Returns:
+            None: 无返回值；客户端关闭时任务自行退出.
+
+        设计逻辑：aio-pika 的 robust 连接只负责连接级重连；broker 主动关闭
+        channel（例如队列被删除）后，纯消费者没有后续操作触发 `_ensure_channel()`，
+        会永久停摆并让消息在队列里积压（有 TTL 时最终丢失）.
+        这里补上恢复路径：恢复失败只记日志，下一轮继续尝试；
+        任务不取消在途消费者，只重建 channel 与注册.
+        """
+        while not self._closed:
+            await asyncio.sleep(_WATCHDOG_INTERVAL)
+            if self._closed or not self._consumers:
+                continue
+            channel = self._channel
+            if channel is not None and not channel.is_closed:
+                continue
+            try:
+                await self._ensure_channel()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001 - 看护失败不能让后台任务退出
+                self._logger.warning(
+                    "RabbitMQ channel watchdog recovery failed: %s",
+                    _safe_error_text(err),
+                )
 
     async def _ack_message(self, message: Any, started: float) -> None:
         """有界确认消息；确认失败记录事件但不掩盖业务结果."""
@@ -346,6 +419,18 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
         started: float,
     ) -> None:
         """在取消调用后继续等待同步线程收尾，并安全确认或重投消息."""
+        if work.cancelled():
+            # 取消 to_thread 只停止等待，线程仍在执行；此时 handler 结果未知，
+            # 立即 nack(requeue=True) 会让重投的消息与仍在运行的线程并发重复处理.
+            # 保持未确认，由 broker 在 channel/连接关闭后重投.
+            self._logger.warning(
+                "RabbitMQ sync handler still running after close timeout; leaving message unacked: "
+                "queue=%s delivery_tag=%s",
+                escape_log_text(registration.queue_name),
+                getattr(message, "delivery_tag", 0),
+            )
+            self._emit("consume", "cancelled", duration=time.perf_counter() - started, error="CancelledError")
+            return
         try:
             result = work.result()
             if inspect.isawaitable(result):
@@ -396,6 +481,9 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
                     # to_thread 的取消只能停止等待，不能终止线程；此时不能立即 nack，
                     # 否则旧线程仍在执行时重投会造成并发重复处理.
                     work = asyncio.create_task(asyncio.to_thread(registration.handler, item))
+                    # 线程任务与随后的结算任务都要登记：aclose() 关闭 channel 前
+                    # 必须等同步 handler 真正结束并完成 ack/nack.
+                    self._track_background_task(work)
                     try:
                         result = await asyncio.shield(work)
                     except asyncio.CancelledError:
@@ -403,7 +491,7 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
 
                         def finish(done: asyncio.Task[Any]) -> None:
                             task = asyncio.create_task(self._finish_sync_handler(done, message, registration, started))
-                            _track_background_task(task)
+                            self._track_background_task(task)
 
                         work.add_done_callback(finish)
                         raise
@@ -427,10 +515,25 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
         return on_message
 
     async def _open_consumer_queue(self, channel: Any, registration: _AsyncConsumer) -> Any:
-        """按注册信息声明或获取队列对象."""
+        """按注册信息声明或获取队列对象；RPC 受 `connection_timeout` 约束."""
+        timeout = self._meta.connection_timeout
         if registration.auto_declare:
-            return await channel.declare_queue(registration.queue_name, durable=self._meta.durable)
-        return await channel.get_queue(registration.queue_name)
+            return await _bounded(
+                channel.declare_queue(
+                    registration.queue_name,
+                    durable=registration.durable,
+                    exclusive=registration.exclusive,
+                    auto_delete=registration.auto_delete,
+                    arguments=registration.arguments,
+                ),
+                timeout,
+                "declare consumer queue",
+            )
+        return await _bounded(
+            channel.get_queue(registration.queue_name),
+            timeout,
+            "open consumer queue",
+        )
 
     async def _cancel_consumer_quiet(self, registration: _AsyncConsumer) -> None:
         """有界撤销一次消费者注册；清理失败不得覆盖原始异常或取消."""
@@ -451,16 +554,26 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
             )
 
     async def _start_consumer(self, channel: Any, registration: _AsyncConsumer) -> str:
-        """在指定 channel 上启动消费者，并更新注册中的 tag 与 queue."""
-        await channel.set_qos(prefetch_count=registration.prefetch)
+        """在指定 channel 上启动消费者，并更新注册中的 tag 与 queue.
+
+        设计逻辑：`set_qos`/`declare_queue`/`consume` 都是驱动 RPC，
+        必须受 `connection_timeout` 约束；否则 broker 半死时调用方（包括
+        channel 重建恢复路径）会无限挂住.
+        """
+        timeout = self._meta.connection_timeout
+        await _bounded(channel.set_qos(prefetch_count=registration.prefetch), timeout, "set qos")
         queue_obj = await self._open_consumer_queue(channel, registration)
         registration.queue = queue_obj
         try:
             tag = str(
-                await queue_obj.consume(
-                    self._consumer_callback(registration),
-                    no_ack=False,
-                    consumer_tag=registration.tag,
+                await _bounded(
+                    queue_obj.consume(
+                        self._consumer_callback(registration),
+                        no_ack=False,
+                        consumer_tag=registration.tag,
+                    ),
+                    timeout,
+                    "start consumer",
                 )
             )
         except BaseException:
@@ -532,6 +645,23 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
             with contextlib.suppress(Exception):
                 await connection.close()
 
+    async def _discard_channel(self, channel: Any) -> None:
+        """丢弃一条状态不可信的 channel：尽力关闭并强制清除引用.
+
+        参数：`channel` 是刚超时的 channel。
+        返回：无返回值。
+
+        原因：驱动可能吞掉取消、操作仍在后台执行，`is_closed` 未必已置位；
+        只调用 `_reset()` 会因“仍打开”而保留它，导致 get 滞留未确认消息、
+        publish 重试重复投递。关闭本身也受 `_CLOSE_TIMEOUT` 约束，
+        即使关闭失败或超时，也强制清空引用，让下一次操作重建.
+        """
+        with contextlib.suppress(Exception):
+            await _bounded(channel.close(), _CLOSE_TIMEOUT, "close channel")
+        async with self._lock:
+            if self._channel is channel:
+                self._channel = None
+
     async def _run(self, operation: str, func: Callable[[Any], Any], *, write: bool, retry: bool | None = None) -> Any:
         attempts = self._attempts(write=write, retry=retry)
 
@@ -540,13 +670,19 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
             try:
                 channel = await self._ensure_channel()
                 return await _bounded(func(channel), self._meta.connection_timeout, operation)
-            except ClientError:
+            except ClientError as err:
+                if isinstance(err, ClientTimeoutError) and channel is not None:
+                    # 驱动可能吞掉取消、操作仍在后台执行：channel 状态不可信，
+                    # 必须丢弃，避免 get 滞留未确认消息或 publish 重试重复投递.
+                    await self._discard_channel(channel)
                 raise
             except Exception as err:
                 mapped = _map_error(err, operation)
                 if isinstance(mapped, ClientConnectionError) and channel is not None:
                     # 只重置本次失败的那条 channel，避免关闭并发任务刚建立的新连接.
                     await self._reset(channel)
+                elif isinstance(mapped, ClientTimeoutError) and channel is not None:
+                    await self._discard_channel(channel)
                 raise mapped from err
 
         started = time.perf_counter()
@@ -768,7 +904,7 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
 
         await self._run("publish", action, write=True, retry=retry)
 
-    async def consume(
+    async def consume(  # noqa: PLR0913 - 公开 API 需要保留队列声明参数
         self,
         queue: str = "",
         handler: Callable[[RmqMessage], Any] | None = None,
@@ -776,6 +912,10 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
         prefetch: int | None = None,
         requeue_on_error: bool = True,
         auto_declare: bool = True,
+        durable: bool | None = None,
+        exclusive: bool = False,
+        auto_delete: bool = False,
+        arguments: Mapping[str, Any] | None = None,
     ) -> str:
         """开始消费队列，返回消费者标签.
 
@@ -785,13 +925,20 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
             prefetch (int | None, optional): 预取数量；None 回落到 `RmqMeta.prefetch`.
             requeue_on_error (bool, optional): 处理抛异常时是否重投；默认 True，避免消息丢失.
                 毒消息应显式设为 False 或配置 DLX，否则会持续重投.
-            auto_declare (bool, optional): 是否按 `RmqMeta.durable` 声明队列.
+            auto_declare (bool, optional): 是否按注册参数声明队列.
+            durable (bool | None, optional): 队列持久化；None 回落到 `RmqMeta.durable`.
+            exclusive (bool, optional): 是否声明排他队列，默认 False.
+            auto_delete (bool, optional): 是否在最后一个消费者断开后自动删除，默认 False.
+            arguments (Mapping[str, Any] | None, optional): AMQP 队列参数（如
+                `x-message-ttl` / 死信路由）；首次声明与重建恢复使用同一组参数，
+                否则 broker 会因属性不一致返回 406 PRECONDITION_FAILED.
 
         Returns:
             str: 消费者标签，只用于观测.
 
         Raises:
-            ClientConfigError: 缺少队列名、handler 不可调用或 prefetch 非法.
+            ClientConfigError: 缺少队列名、handler 不可调用、prefetch 非法，
+                或队列参数不是映射.
             ClientStateError: 注册期间 channel 连续被替换，或客户端已关闭.
             ClientOperationError: broker 拒绝消费.
             ClientConnectionError: 连接不可用.
@@ -801,7 +948,8 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
             普通网络抖动由 aio-pika 的 robust 连接恢复.
             channel 因 broker 主动关闭（例如队列被删除）而重建时，
             客户端会自动恢复已注册的消费者；
-            `auto_declare=True` 的消费者会重新声明队列.
+            `auto_declare=True` 的消费者会重新声明队列，并复用注册时的
+            `durable` / `exclusive` / `auto_delete` / `arguments`.
             恢复失败只记日志，注册保留到下一次 channel 重建再试.
             注册阶段若 channel 被其它任务反复替换，最多尝试 5 次，之后抛 `ClientStateError`.
             返回的 tag 只用于观测.
@@ -817,12 +965,21 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
             raise ClientConfigError("consume requires a callable handler")
         count = self._meta.prefetch if prefetch is None else prefetch
         require_int(count, "RmqAsyncClient.consume prefetch", minimum=1)
+        is_durable = self._meta.durable if durable is None else require_bool(durable, "RmqAsyncClient.consume durable")
+        is_exclusive = require_bool(exclusive, "RmqAsyncClient.consume exclusive")
+        is_auto_delete = require_bool(auto_delete, "RmqAsyncClient.consume auto_delete")
+        if arguments is not None and not isinstance(arguments, Mapping):
+            raise ClientConfigError("RmqAsyncClient.consume arguments must be a mapping")
         registration = _AsyncConsumer(
             queue_name=queue_name,
             handler=handler,
             prefetch=count,
             requeue_on_error=requeue_on_error,
             auto_declare=auto_declare,
+            durable=is_durable,
+            exclusive=is_exclusive,
+            auto_delete=is_auto_delete,
+            arguments=dict(arguments) if arguments is not None else None,
             tag=f"omniutils-{uuid.uuid4().hex}",
         )
         for attempt in range(1, _CONSUME_REGISTER_ATTEMPTS + 1):
@@ -833,15 +990,22 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
                 raise
             except Exception as err:
                 raise _map_error(err, "consume") from err
-            async with self._lock:
-                current = self._channel
-                if self._closed:
-                    state = "closed"
-                elif current is not None and current is channel and not current.is_closed:
-                    self._consumers.append(registration)
-                    state = "registered"
-                else:
-                    state = "retry"
+            try:
+                async with self._lock:
+                    current = self._channel
+                    if self._closed:
+                        state = "closed"
+                    elif current is not None and current is channel and not current.is_closed:
+                        self._consumers.append(registration)
+                        self._start_watchdog_locked()
+                        state = "registered"
+                    else:
+                        state = "retry"
+            except BaseException:
+                # 等锁期间被取消时 broker 侧消费者已经启动、本地还没登记；
+                # 必须在此撤销，否则它会不受 aclose() 管理地继续消费消息.
+                await self._cancel_consumer_quiet(registration)
+                raise
             if state == "registered":
                 return tag
             # 启动期间 channel 被关闭或替换：撤销这次注册，在新 channel 上重试.
@@ -857,15 +1021,17 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
         )
 
     async def ping(self) -> bool:
-        """检查连接是否可用.
+        """检查连接与 channel 是否可用.
 
         连接尚未建立时会先建立一次；否则等待 robust 连接的 `ready()`，
-        最多等待 `connection_timeout` 秒.
+        最多等待 `connection_timeout` 秒；随后确认当前 channel 未关闭.
 
         Returns:
-            bool: 连接可用时返回 True.
+            bool: 连接可用且 channel 未关闭时返回 True.
 
-        设计逻辑：探测失败只重置本次探测使用的连接，其它任务可能已经重连成功；
+        设计逻辑：robust 连接 `ready()` 只说明连接可用，channel 仍可能已被关闭；
+        发布/消费会因此失败，所以健康检查必须同时看 channel.
+        探测失败只重置本次探测使用的连接，其它任务可能已经重连成功；
         异常被吞成 False，便于 `health_all()` 继续检查其它名称.
         """
         try:
@@ -876,6 +1042,10 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
             ready = getattr(connection, "ready", None)
             if callable(ready):
                 await _bounded(ready(), self._meta.connection_timeout, "ping")
+            channel = self._channel
+            if channel is not None and channel.is_closed:
+                await self._reset(failed_channel=channel)
+                return False
             return True
         except ClientError:
             return False
@@ -886,10 +1056,51 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
             self._logger.warning("RabbitMQ ping failed: %s", _safe_error_text(err))
             return False
 
+    def _track_background_task(self, task: asyncio.Task[Any]) -> None:
+        """保留后台收尾任务的强引用，完成后自动移出集合.
+
+        参数：`task` 是同步 handler 的线程任务或补做 ack/nack 的结算任务.
+        返回：无返回值.
+        原因：事件循环只持弱引用，不在这里保活会被 GC 中断，消息结算丢失.
+        """
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _drain_background(self) -> None:
+        """等待后台收尾与结算任务完成；超出关闭超时后取消剩余任务.
+
+        Returns:
+            None: 无返回值.
+
+        设计逻辑：同步 handler 线程不可取消，其 `to_thread` 任务要等线程结束后
+        才触发结算任务；这里循环等待两阶段都完成，并受同一个关闭超时约束.
+        未完成的结算保持未确认，由 broker 重投：
+        宁可重复投递，也不能在未确认 handler 结果时伪造 ack.
+        """
+        deadline = time.monotonic() + _CLOSE_TIMEOUT
+        while True:
+            pending = {task for task in self._background if not task.done()}
+            if not pending:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                self._logger.warning(
+                    "RabbitMQ close timed out waiting for %d background settlement tasks; their messages stay unacked",
+                    len(pending),
+                )
+                return
+            await asyncio.wait(pending, timeout=remaining)
+            # 让刚完成任务的 done 回调先运行：它可能登记新的延迟结算任务.
+            await asyncio.sleep(0)
+
     async def aclose(self) -> None:
         """关闭消费者、channel 与连接；可重复调用.
 
         取消消费者与关闭连接的异常都被吞掉，保证关停流程不会因单个驱动错误中断.
+        关闭前等待延迟结算任务完成，未完成的保持未确认，由 broker 重投.
         关闭被取消时恢复可重试状态，保留 channel/connection 引用，允许再次关闭.
 
         Returns:
@@ -912,12 +1123,14 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
         try:
             for registration in consumers:
                 await self._cancel_consumer_quiet(registration)
+            # 延迟结算的 ack/nack 需要 channel，必须在关闭 channel 之前排空.
+            await self._drain_background()
             if channel is not None:
                 with contextlib.suppress(Exception):
-                    await channel.close()
+                    await _bounded(channel.close(), _CLOSE_TIMEOUT, "close channel")
             if connection is not None:
                 with contextlib.suppress(Exception):
-                    await connection.close()
+                    await _bounded(connection.close(), _CLOSE_TIMEOUT, "close connection")
         except BaseException:
             async with self._lock:
                 self._closed = False
@@ -928,6 +1141,12 @@ class RmqAsyncClient(AsyncClientRegistry, _RmqShared):
                 self._channel = None
             if self._connection is connection:
                 self._connection = None
+            watchdog = self._watchdog
+            self._watchdog = None
+        if watchdog is not None and not watchdog.done():
+            watchdog.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watchdog
 
     async def __aenter__(self) -> Self:
         """进入异步上下文时确保连接与 channel 可用并返回自身.

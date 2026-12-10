@@ -28,7 +28,7 @@ from typing import Any, Final, Literal, Self, cast
 
 from omniutils.scheduler.guard import TaskGuard
 from omniutils.scheduler.schedule import Schedule
-from omniutils.utils.callables import is_await_fun
+from omniutils.utils.callables import is_await_fun, is_generator_fun
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,9 @@ _QUEUE_RETRY_DELAY: Final[float] = 1.0
 
 # 墙钟回拨检测的容差，避免浮点噪声导致误报.
 _CLOCK_EPSILON: Final[float] = 1e-9
+
+# 触发迟到超过该秒数记为一次 misfire：错过的周期不补跑，只在当前时刻触发一次.
+_MISFIRE_TOLERANCE: Final[float] = 1.0
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,7 @@ class SchedulerStats:
         guard_errors (int): 守卫获取或释放失败的次数.
         schedule_errors (int): 计算下一次触发失败或返回非法值的次数.
         stuck (int): 最近一次 `stop()` 超时时仍未结束的条目数.
+        misfires (int): 触发迟到超过 1 秒的次数；错过的周期不补跑，只记一次.
 
     设计逻辑：快照在同一把锁内复制，调用方拿到后可以安全跨线程读取；
     `queue_full` 与 `skipped` 分开计数，便于区分“背压”与“重叠保护”导致的丢弃.
@@ -87,6 +91,7 @@ class SchedulerStats:
     guard_errors: int
     schedule_errors: int
     stuck: int
+    misfires: int = 0
 
 
 @dataclass(eq=False)
@@ -297,6 +302,7 @@ class Scheduler:
         self._guard_errors = 0
         self._schedule_errors = 0
         self._stuck = 0
+        self._misfires = 0
 
     def add(
         self,
@@ -322,13 +328,14 @@ class Scheduler:
             ValueError: 名称为空或重复、`schedule.next_after` 返回非法值，
                 或表达式在可预见范围内不会触发.
             TypeError: `schedule` 没有可调用的 `next_after`、`func` 不可调用，
-                或 `func` 是协程函数.
+                或 `func` 是协程函数/生成器函数.
             RuntimeError: 调度器已经停止，不能再注册新任务.
 
         设计逻辑：第一次触发时刻在注册时计算，因此“从注册时刻开始计时”；
         `Delay` 的一次性状态也在此刻进入已计算状态.
         调度器已启动时注册同样安全，新任务会在下一次调度循环被看到.
-        同步调度器不能 await，因此协程函数必须在注册期拒绝，而不是静默丢弃.
+        同步调度器不能 await，因此协程函数必须在注册期拒绝，而不是静默丢弃；
+        生成器函数调用后只得到未迭代的生成器对象，同样在注册期拒绝.
         """
         if not isinstance(name, str) or not name.strip():
             raise ValueError("task name must be a non-empty string")
@@ -336,6 +343,9 @@ class Scheduler:
             raise TypeError("schedule must provide a callable next_after(now)")
         if not callable(func):
             raise TypeError("task func must be callable")
+        if is_generator_fun(func):
+            # 生成器函数调用后只得到未被迭代的生成器对象，任务体根本不会执行.
+            raise TypeError("Scheduler task func must not be a generator function")
         if is_await_fun(func):
             raise TypeError("Scheduler task func must be synchronous; use AsyncScheduler")
         uses_wall_clock = bool(getattr(schedule, "uses_wall_clock", False))
@@ -488,6 +498,7 @@ class Scheduler:
                 guard_errors=self._guard_errors,
                 schedule_errors=self._schedule_errors,
                 stuck=self._stuck,
+                misfires=self._misfires,
             )
 
     def _coerce_due(self, value: float, name: str) -> float:
@@ -674,11 +685,15 @@ class Scheduler:
 
         设计逻辑：`next_after` 在锁外执行，期间任务可能已被取消；
         先按身份校验再写入，避免复活已移除任务.
+        `now` 明显晚于原定触发时刻时只记 misfire，错过的周期不补跑：
+        调度线程阻塞或系统暂停后，一轮触发合并为当前时刻的一次执行.
         `inf` 表示一次性任务或永不触发；只有成功入队才移除一次性任务，
         否则在短暂延迟后重试，避免队列满时静默丢弃 `Delay`.
         """
         if task not in self._tasks:
             return
+        if now - task.next_due > _MISFIRE_TOLERANCE:
+            self._misfires += 1
         task.next_due = next_due
         submitted = self._submit_locked(task)
         if math.isinf(next_due):

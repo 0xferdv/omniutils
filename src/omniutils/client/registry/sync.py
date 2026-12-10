@@ -26,6 +26,7 @@ import contextlib
 import functools
 import os
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any, ClassVar, NoReturn, Self, cast
@@ -534,8 +535,15 @@ class SyncClientRegistry(ObserverMixin):
         return result
 
     @classmethod
-    def _clear_closing(cls, state: SyncRegistryState, name: str, client: SyncClientProtocol | None) -> None:
-        """只清除属于该实例的"关闭中"标记与超时记录.
+    def _clear_closing(
+        cls,
+        state: SyncRegistryState,
+        name: str,
+        client: SyncClientProtocol | None,
+        *,
+        error: BaseException | None = None,
+    ) -> None:
+        """清除属于该实例的"关闭中"标记、超时记录并唤醒等待者.
 
         名称可能在旧实例关闭期间被新实例复用，按实例身份清理可避免误伤新实例.
         调用方必须已持有 `state.lock`.
@@ -544,11 +552,16 @@ class SyncClientRegistry(ObserverMixin):
             state (SyncRegistryState): 发起关闭时的注册表状态.
             name (str): 连接名.
             client (Any): 本次关闭的实例.
+            error (BaseException | None, optional): 关闭失败时的原始异常；
+                并发等待同一个关闭的调用者会收到它. `None` 表示关闭成功结束.
         """
         entry = state.entries.get(name)
         if entry is not None and entry.client is client:
             entry.closing = False
             entry.stuck = False
+            entry.close_error = error
+            if entry.close_event is not None:
+                entry.close_event.set()
 
     @classmethod
     def _mark_stuck(cls, state: SyncRegistryState, name: str, client: SyncClientProtocol, box: Future[Any]) -> None:
@@ -580,13 +593,19 @@ class SyncClientRegistry(ObserverMixin):
             done (Future[Any]): 后台 `close()` 的结果.
         """
         error = None if done.cancelled() else done.exception()
+        event = None
         with state.lock:
             entry = state.entries.get(name)
             if entry is not None and entry.client is client:
                 entry.closing = False
                 entry.stuck = False
+                entry.close_error = error
+                event = entry.close_event
                 if error is None:
                     state.entries.pop(name, None)
+        if event is not None:
+            # 唤醒所有等待同一个关闭任务的并发调用者.
+            event.set()
         if error is None:
             _REGISTRY_LOGGER.info("client closed (finished after timeout): %s[%s]", cls.__name__, name)
         else:
@@ -621,18 +640,47 @@ class SyncClientRegistry(ObserverMixin):
         设计逻辑：关闭成功后才移除条目；失败时保留，调用方可以修复外部条件后重试.
         超时不等于完成，后台回调 `_finish_late_close` 负责最终收尾，
         期间名称不可复用，避免新旧实例共享同名状态.
+        并发调用者共享同一个关闭任务并等待它完成，避免第二个调用者提前返回；
+        等待方使用自己的 `timeout`，超时只结束等待，不取消正在进行的关闭.
         """
         if timeout is not None:
             require_number(timeout, "close_named timeout", minimum=0, exclusive_min=True)
         state = cls._state
+        leader = False
         with state.lock:
             entry = state.entries.get(name)
-            if entry is None or entry.closing:
+            if entry is None:
                 return
             client = entry.client
-            entry.closing = True
-            if entry.starting is not None:
-                entry.starting.set()
+            event = entry.close_event
+            if not entry.closing:
+                leader = True
+                entry.closing = True
+                entry.stuck = False
+                entry.close_error = None
+                event = threading.Event()
+                entry.close_event = event
+                if entry.starting is not None:
+                    entry.starting.set()
+        if not leader:
+            # 由另一个调用者负责关闭：等待同一个关闭结果，而不是提前返回.
+            if event is None:
+                raise ClientStateError(f"client {name!r} is closing without an active close task")
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while True:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    closed, error, next_event = False, None, None
+                else:
+                    closed, error, next_event = cls._wait_close_round(state, name, entry, event, remaining)
+                if not closed:
+                    raise ClientStateError(f"closing client {name!r} timed out: another close is still running")
+                if next_event is None:
+                    if error is not None:
+                        raise error
+                    return
+                # 等待期间已有新一轮关闭开始：上一轮结果被覆盖，继续等当前这一代.
+                event = next_event
         try:
             if timeout is None:
                 client.close()
@@ -645,14 +693,17 @@ class SyncClientRegistry(ObserverMixin):
         except _CloseTimeoutError as err:
             cls._mark_stuck(state, name, client, err.box)
             raise ClientStateError(f"closing client {name!r} timed out: {err}") from None
-        except BaseException:
+        except BaseException as err:
             with state.lock:
-                cls._clear_closing(state, name, client)
+                cls._clear_closing(state, name, client, error=err)
             raise
         with state.lock:
             # 关闭成功后才移除；关闭失败时保留条目，调用方可以修复外部条件后重试.
             if state.entries.get(name) is entry:
                 state.entries.pop(name, None)
+            entry.close_error = None
+            if entry.close_event is not None:
+                entry.close_event.set()
         _REGISTRY_LOGGER.info("client closed: %s[%s]", cls.__name__, name)
 
     @classmethod
@@ -675,17 +726,24 @@ class SyncClientRegistry(ObserverMixin):
 
         设计逻辑：先在锁内挑选并标记待关闭名称，再在锁外逐个关闭，
         既避免长时间持锁，也防止并发调用重复关闭同一实例.
+        对已被其它调用者认领的名称，本调用等待同一个关闭任务完成，
+        而不是跳过并让调用方误以为全部关闭已经结束.
         """
         if timeout is not None:
             require_number(timeout, "close_all timeout", minimum=0, exclusive_min=True)
         state = cls._state
         with state.lock:
             targets: list[tuple[str, SyncEntry]] = []
+            waits: list[tuple[str, SyncEntry]] = []
             for name, entry in state.entries.items():
                 if entry.closing:
-                    # 另一个调用者正在关闭该名称，本次跳过.
+                    # 另一个调用者正在关闭该名称：本调用者仍等待同一个关闭任务.
+                    waits.append((name, entry))
                     continue
                 entry.closing = True
+                entry.stuck = False
+                entry.close_error = None
+                entry.close_event = threading.Event()
                 if entry.starting is not None:
                     entry.starting.set()
                 targets.append((name, entry))
@@ -695,6 +753,7 @@ class SyncClientRegistry(ObserverMixin):
             for _index, (name, entry) in enumerate(targets):
                 client = entry.client
                 timed_out = False
+                error: BaseException | None = None
                 try:
                     if timeout is None:
                         client.close()
@@ -711,7 +770,8 @@ class SyncClientRegistry(ObserverMixin):
                     client.logger.warning(
                         "timed out closing client %s[%s]; waiting in the background", cls.__name__, name
                     )
-                except Exception:
+                except Exception as err:
+                    error = err
                     failures.append(name)
                     client.logger.exception("failed to close client %s[%s]", cls.__name__, name)
                 else:
@@ -719,17 +779,21 @@ class SyncClientRegistry(ObserverMixin):
                         # 只移除本次关闭的实例，避免误删关闭期间新建的同名客户端.
                         if state.entries.get(name) is entry:
                             state.entries.pop(name, None)
+                        entry.close_error = None
+                        if entry.close_event is not None:
+                            entry.close_event.set()
                 finally:
-                    if not timed_out:
+                    if not timed_out and error is not None:
                         with state.lock:
-                            cls._clear_closing(state, name, client)
-        except BaseException:
+                            cls._clear_closing(state, name, client, error=error)
+            cls._wait_for_shared_closes(waits, timeout, failures)
+        except BaseException as err:
             # KeyboardInterrupt / SystemExit 穿过循环时，尚未处理的名称还带着
             # closing 标记，不恢复会让 init()/open() 永远报“正在关闭”.
             # 已超时的名称保持 closing/stuck，由 abandon_* 显式恢复.
             with state.lock:
                 for remaining_name, remaining_entry in targets[_index:]:
-                    cls._clear_closing(state, remaining_name, remaining_entry.client)
+                    cls._clear_closing(state, remaining_name, remaining_entry.client, error=err)
             raise
         if failures:
             raise ClientStateError(f"failed or timed out closing {cls.__name__} clients: {', '.join(failures)}")
@@ -738,6 +802,94 @@ class SyncClientRegistry(ObserverMixin):
             cls.__name__,
             len(targets) - len(failures),
         )
+
+    @classmethod
+    def _wait_close_round(
+        cls,
+        state: SyncRegistryState,
+        name: str,
+        entry: SyncEntry,
+        event: threading.Event,
+        wait: float | None,
+    ) -> tuple[bool, BaseException | None, threading.Event | None]:
+        """等待一轮关闭闭环，并在锁内读取这一轮的结果.
+
+        Args:
+            state (SyncRegistryState): 注册表状态.
+            name (str): 连接名.
+            entry (SyncEntry): 发起等待时该名称的条目.
+            event (threading.Event): 本轮关闭的完成信号.
+            wait (float | None): 本轮等待秒数；None 表示一直等待.
+
+        Returns:
+            tuple[bool, BaseException | None, threading.Event | None]:
+                第一项为 False 表示等待超时；第二项是本轮关闭失败时的原始异常；
+                第三项非 None 表示等待期间已有新一轮关闭开始，本轮结果已被覆盖.
+
+        设计逻辑：事件被设置后，`close_error` 仍可能被下一代关闭重置为 None；
+        必须回到锁内确认事件仍是当前这一代（`entry.close_event is event`），
+        否则会把“关闭失败”误读成“关闭成功”.
+        """
+        if not event.wait(wait):
+            return False, None, None
+        with state.lock:
+            if state.entries.get(name) is not entry:
+                # 条目已移除：本轮关闭成功，或名称被显式放弃.
+                return True, None, None
+            if entry.close_event is event:
+                return True, entry.close_error, None
+            return True, None, entry.close_event
+
+    @classmethod
+    def _wait_for_shared_closes(
+        cls,
+        waits: list[tuple[str, SyncEntry]],
+        timeout: float | None,
+        failures: list[str],
+    ) -> None:
+        """等待其它调用者正在执行的关闭任务，并登记失败或超时.
+
+        Args:
+            waits (list[tuple[str, SyncEntry]]): 关闭中的名称与条目快照.
+            timeout (float | None): 每个关闭任务的最长等待秒数；None 表示一直等待.
+            failures (list[str]): 失败名称收集列表，就地追加.
+
+        Returns:
+            None: 无返回值.
+
+        设计逻辑：与异步注册表的 `aclose_all()` 一致，等待同一个关闭任务，
+        而不是跳过并让调用方误以为全部关闭已经结束；
+        等待方使用自己的 `timeout`，超时只结束等待，不取消正在进行的关闭.
+        """
+        for name, entry in waits:
+            event = entry.close_event
+            if event is None:
+                failures.append(name)
+                continue
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while True:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    closed, error, next_event = False, None, None
+                else:
+                    closed, error, next_event = cls._wait_close_round(cls._state, name, entry, event, remaining)
+                if not closed:
+                    failures.append(name)
+                    _REGISTRY_LOGGER.warning("timed out waiting for another close of client %s[%s]", cls.__name__, name)
+                    break
+                if next_event is not None:
+                    # 新一轮关闭已开始：旧结果被覆盖，继续等当前这一代.
+                    event = next_event
+                    continue
+                if error is not None:
+                    failures.append(name)
+                    entry.client.logger.error(
+                        "client %s[%s] failed to close: %s",
+                        cls.__name__,
+                        name,
+                        escape_log_text(error),
+                    )
+                break
 
     @classmethod
     def abandon_named(cls, name: str = "default") -> bool:
@@ -763,6 +915,10 @@ class SyncClientRegistry(ObserverMixin):
             if entry is None or not entry.stuck:
                 return False
             state.entries.pop(name, None)
+            # 关闭已被放弃：唤醒等待同一关闭任务的调用者，明确告诉他们未得到可靠结果.
+            entry.close_error = ClientStateError(f"client {name!r} was abandoned while its close() was still running")
+            if entry.close_event is not None:
+                entry.close_event.set()
         _REGISTRY_LOGGER.warning(
             "timed out closing client %s[%s]; the name was abandoned and the background close() "
             "is still running, so resources may leak",

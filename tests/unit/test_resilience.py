@@ -13,6 +13,7 @@ from omniutils.client.errors import (
     ClientConfigError,
     ClientConnectionError,
     ClientPoolExhaustedError,
+    ClientResponseError,
     ClientTimeoutError,
 )
 from omniutils.client.resilience import (
@@ -133,6 +134,27 @@ def test_guard_classifies_errors() -> None:
         raise ValueError("business")
     state = breaker.state
     assert state is CircuitState.CLOSED
+
+
+def test_guard_counts_429_as_failure_but_other_4xx_as_success() -> None:
+    """429 表示后端过载必须计失败; 其他 4xx 表示后端已响应, 不计失败."""
+    breaker = CircuitBreaker(CircuitConfig(failure_threshold=1))
+    with pytest.raises(ClientResponseError), breaker.guard():
+        raise ClientResponseError("too many", status_code=429, method="GET", url="/x")
+    assert breaker.state is CircuitState.OPEN
+
+    breaker.reset()
+    with pytest.raises(ClientResponseError), breaker.guard():
+        raise ClientResponseError("bad request", status_code=400, method="GET", url="/x")
+    assert breaker.snapshot()["state"] == CircuitState.CLOSED.value
+
+
+def test_guard_marks_explicit_failure_on_successful_exit() -> None:
+    """guard 体内可显式标记后端失败: 正常退出也按失败记账."""
+    breaker = CircuitBreaker(CircuitConfig(failure_threshold=1))
+    with breaker.guard() as outcome:
+        outcome.mark_failure()
+    assert breaker.state is CircuitState.OPEN
 
 
 def test_circuit_logger_failure_does_not_leak_half_open_slot() -> None:

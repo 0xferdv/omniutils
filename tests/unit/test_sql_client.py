@@ -16,6 +16,7 @@ import pytest
 from omniutils.client.errors import (
     ClientConfigError,
     ClientConnectionError,
+    ClientOperationError,
     ClientPoolExhaustedError,
     ClientStateError,
     ClientTimeoutError,
@@ -152,6 +153,29 @@ async def test_aiomysql_acquire_skips_ping_when_probe_disabled() -> None:
     assert isinstance(await backend.acquire(), Conn)
 
 
+async def test_aiomysql_broken_release_logs_pool_failure(caplog: pytest.LogCaptureFixture) -> None:
+    """关闭坏连接后归还池失败时记录告警，不静默吞掉容量泄漏."""
+    meta = SqlMeta(driver="mysql", host="h", port=3306, user="u", password="p", database="d")
+    logger = logging.getLogger("test.sql.aiomysql.release")
+    backend = _AiomysqlBackend(meta, logger=logger)
+
+    class Conn:
+        def close(self) -> None:
+            pass
+
+    class Pool:
+        def release(self, conn: Any) -> None:
+            raise RuntimeError("pool closed with secret=abc")
+
+    backend._pool = Pool()
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        await backend.release(Conn(), broken=True)
+    messages = [record.getMessage() for record in caplog.records if record.name == logger.name]
+    assert messages
+    # 只记录异常类型，不把可能含 DSN/口令的异常原文写进日志.
+    assert all("secret=abc" not in message for message in messages)
+
+
 def test_sync_sqlite_crud_and_transaction(tmp_path: Path) -> None:
     client = SqlClient(_meta(tmp_path / "sync.db"))
     try:
@@ -204,6 +228,41 @@ async def test_async_sqlite_crud_and_transaction(tmp_path: Path) -> None:
         await client.aclose()
         await client.aclose()
     assert client.closed
+
+
+def test_sync_fetch_rejects_duplicate_column_names(tmp_path: Path) -> None:
+    """同名列转字典会静默丢列，必须在转换前拒绝并提示用别名."""
+    client = SqlClient(_meta(tmp_path / "dup.db"))
+    try:
+        with pytest.raises(ClientOperationError, match="duplicate column names"):
+            client.fetch_all("SELECT 1 AS id, 2 AS id")
+        with pytest.raises(ClientOperationError, match="duplicate column names"):
+            client.fetch_one("SELECT 1 AS id, 2 AS id")
+        # 空结果同样拒绝：列歧义属于查询形状问题，与是否有行无关.
+        with pytest.raises(ClientOperationError, match="duplicate column names"):
+            client.fetch_all("SELECT 1 AS id, 2 AS id WHERE 0")
+        with pytest.raises(ClientOperationError, match="duplicate column names"):
+            client.fetch_one("SELECT 1 AS id, 2 AS id WHERE 0")
+        # as_dict=False 保留位置语义，不受同名列影响.
+        assert client.fetch_all("SELECT 1 AS id, 2 AS id", as_dict=False) == [(1, 2)]
+        # 别名消歧后正常返回.
+        assert client.fetch_one("SELECT 1 AS a_id, 2 AS b_id") == {"a_id": 1, "b_id": 2}
+    finally:
+        client.close()
+
+
+async def test_async_fetch_rejects_duplicate_column_names(tmp_path: Path) -> None:
+    """异步客户端与同步语义一致：同名列映射直接拒绝."""
+    client = SqlAsyncClient(_meta(tmp_path / "dup_async.db"))
+    try:
+        with pytest.raises(ClientOperationError, match="duplicate column names"):
+            await client.fetch_all("SELECT 1 AS id, 2 AS id")
+        with pytest.raises(ClientOperationError, match="duplicate column names"):
+            await client.fetch_one("SELECT 1 AS id, 2 AS id")
+        assert await client.fetch_all("SELECT 1 AS id, 2 AS id", as_dict=False) == [(1, 2)]
+        assert await client.fetch_one("SELECT 1 AS a_id, 2 AS b_id") == {"a_id": 1, "b_id": 2}
+    finally:
+        await client.aclose()
 
 
 def test_sync_sqlite_file_uri_supports_shared_memory() -> None:
@@ -446,6 +505,46 @@ async def test_async_backend_start_failure_resets_state() -> None:
     assert backend._created == 0
     with pytest.raises(ClientStateError, match="not started"):
         await backend.acquire()
+
+
+async def test_async_pool_create_failure_reclaims_slot_without_waiting_for_lock() -> None:
+    """建连失败后的槽位回收不得依赖池锁，否则等待锁时被取消会永久泄漏容量."""
+    meta = SqlMeta(
+        driver="sqlite",
+        database=":memory:",
+        min_size=1,
+        max_size=1,
+        connect_timeout=5,
+        read_timeout=5,
+        pool_timeout=1,
+    )
+    connect_started = asyncio.Event()
+    connect_release = asyncio.Event()
+
+    class FailingBackend(_QueueAsyncBackend):
+        def _require_driver(self) -> None:
+            pass
+
+        async def _connect(self) -> Any:
+            connect_started.set()
+            await connect_release.wait()
+            raise RuntimeError("boom")
+
+    backend = FailingBackend(meta, logger=logging.getLogger("test.sql.cancel"))
+    backend._idle = []
+    backend._created = 0
+    task = asyncio.create_task(backend.acquire())
+    await asyncio.wait_for(connect_started.wait(), timeout=2.0)
+    await backend._lock.acquire()
+    try:
+        connect_release.set()
+        # 旧实现会在锁外先等 `self._lock` 再扣减槽位；测试持有锁时应立即失败（原始异常），
+        # 而不是卡在锁上直到被取消、把 `_created` 永久留在 1.
+        with pytest.raises(RuntimeError, match="boom"):
+            await asyncio.wait_for(task, 1.0)
+    finally:
+        backend._lock.release()
+    assert backend._created == 0
 
 
 async def test_release_backend_keeps_primary_exception() -> None:
@@ -1093,6 +1192,13 @@ async def test_async_rollback_failure_records_circuit_failure(monkeypatch: pytes
         assert client.breaker.state is CircuitState.OPEN
     finally:
         await client.aclose()
+
+
+def test_sqlite_locked_is_operation_error_not_connection_error() -> None:
+    """database is locked 是并发争用而非连接损坏, 不能重试/丢弃连接/计入熔断."""
+    mapped = _map_error(sqlite3.OperationalError("database is locked"), "execute")
+    assert isinstance(mapped, ClientOperationError)
+    assert not isinstance(mapped, ClientConnectionError)
 
 
 def test_postgres_statement_timeout_maps_to_client_timeout() -> None:

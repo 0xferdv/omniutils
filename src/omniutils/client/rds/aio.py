@@ -86,6 +86,9 @@ class RdsAsyncClient(AsyncClientRegistry, _RdsShared):
         self._lock = asyncio.Lock()
         self._client = client
         self._closed = False
+        self._closing = False
+        # 与同步实现一致：关闭动作推进世代，用于识别与关闭重叠的在途命令.
+        self._generation = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pid: int | None = None
         self._started = False
@@ -216,19 +219,35 @@ class RdsAsyncClient(AsyncClientRegistry, _RdsShared):
         self._ensure_loop()
         client = self._client
         if client is not None:
-            if self._closed:
+            if self._closed or self._closing:
                 raise ClientStateError(f"{type(self).__name__} is closed")
             # 注入或已建好的客户端也要标记 `started`，否则健康检查会误报未启动.
             self._started = True
             return cast("redis.asyncio.Redis", client)
         async with self._lock:
-            if self._closed:
+            if self._closed or self._closing:
                 raise ClientStateError("RdsAsyncClient is closed")
             if self._client is None:
                 redis_mod = _load_redis()
                 self._client = redis_mod.asyncio.Redis(**self._redis_kwargs())
             self._started = True
             return cast("redis.asyncio.Redis", self._client)
+
+    def _check_operation(self, generation: int, cause: BaseException | None = None) -> None:
+        """若命令期间发生关闭动作，转成不可重试的本地状态错误.
+
+        与同步实现一致：`_generation` 只在事件循环线程内、`_lock` 下修改，
+        命令也运行在同一循环，读取计数无需再加锁.
+
+        Args:
+            generation (int): 命令开始时记录的关闭世代.
+            cause (BaseException | None): 触发检查的原始异常.
+
+        Raises:
+            ClientStateError: 命令与关闭动作重叠.
+        """
+        if self._generation != generation or self._closed or self._closing:
+            raise ClientStateError("RdsAsyncClient was closed during the operation") from cause
 
     async def _run(
         self,
@@ -264,17 +283,25 @@ class RdsAsyncClient(AsyncClientRegistry, _RdsShared):
         started = time.perf_counter()
         try:
             client = await self._ensure_client()
+            async with self._lock:
+                if self._closed or self._closing:
+                    # 在 try 内抛出是为了让 failure 事件与其它建连失败保持一致.
+                    raise ClientStateError("RdsAsyncClient is closed")  # noqa: TRY301
+                generation = self._generation
         except BaseException as err:
             self._emit(operation, "failure", duration=time.perf_counter() - started, error=type(err).__name__)
             raise
         attempts = self._attempts(write=write, retry=retry)
 
         async def invoke() -> Any:
+            self._check_operation(generation)
             try:
                 return await func(client)
-            except ClientError:
+            except ClientError as err:
+                self._check_operation(generation, err)
                 raise
             except Exception as err:
+                self._check_operation(generation, err)
                 raise self._map_error(err, operation) from err
 
         outcome = "failure"
@@ -943,11 +970,17 @@ class RdsAsyncClient(AsyncClientRegistry, _RdsShared):
         if self._closed:
             return
         async with self._lock:
-            if self.closed:
+            if self._closed or self._closing:
                 return
-            self._closed = True
+            # 先推进世代并标记关闭中：与本次关闭重叠的在途命令会收到
+            # ClientStateError，而不是对已关闭的连接池重试.
+            self._closing = True
+            self._generation += 1
             client = self._client
         if client is None:
+            async with self._lock:
+                self._closed = True
+                self._closing = False
             return
         try:
             await client.aclose()
@@ -956,10 +989,13 @@ class RdsAsyncClient(AsyncClientRegistry, _RdsShared):
                 if self._client is None:
                     self._client = client
                 self._closed = False
+                self._closing = False
             raise
         async with self._lock:
             if self._client is client:
                 self._client = None
+            self._closed = True
+            self._closing = False
 
     async def __aenter__(self) -> Self:
         """进入异步上下文时启动并返回资源.

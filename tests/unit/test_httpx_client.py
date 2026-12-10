@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import threading
 from typing import TYPE_CHECKING, Any, cast
@@ -161,6 +162,153 @@ def test_httpx_meta_error_messages_do_not_leak_credentials() -> None:
     assert "s3cr3t" not in str(info2.value)
 
 
+def test_sync_stream_rejects_empty_method_without_sending() -> None:
+    """流式入口与 request() 一样在校验阶段拒绝空方法，不能把空串交给驱动."""
+    calls: list[int] = []
+
+    def handler(request: Any) -> Any:
+        calls.append(1)
+        return httpx.Response(200, content=b"")
+
+    meta = HttpxMeta(base_url="https://svc.test")
+    with (
+        HttpxClient(meta, transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(ClientConfigError, match="method must not be empty"),
+        client.stream("", "/x"),
+    ):
+        pass
+    assert calls == []
+
+
+async def test_async_stream_rejects_empty_method_without_sending() -> None:
+    """异步流式入口同样在发请求前拒绝空方法."""
+    calls: list[int] = []
+
+    def handler(request: Any) -> Any:
+        calls.append(1)
+        return httpx.Response(200, content=b"")
+
+    meta = HttpxMeta(base_url="https://svc.test")
+    client = HttpxAsyncClient(meta, transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(ClientConfigError, match="method must not be empty"):
+            async with client.stream("", "/x"):
+                pass
+    finally:
+        await client.aclose()
+    assert calls == []
+
+
+def test_sync_raise_for_status_false_5xx_counts_as_circuit_failure() -> None:
+    """raise_for_status=False 时 5xx 仍必须计入熔断与失败指标."""
+
+    def handler(request: Any) -> Any:
+        return httpx.Response(503, text="down")
+
+    events: list[Any] = []
+    meta = HttpxMeta(
+        base_url="https://svc.test",
+        retry=RetryPolicy(attempts=1),
+        raise_for_status=False,
+        circuit=CircuitConfig(failure_threshold=2),
+    )
+    with HttpxClient(meta, transport=httpx.MockTransport(handler)) as client:
+        client.set_observer(events.append)
+        assert client.get("/x").status_code == 503
+        assert client.breaker.state is CircuitState.CLOSED
+        assert client.get("/x").status_code == 503
+        assert client.breaker.snapshot()["state"] == CircuitState.OPEN.value
+    assert [event.outcome for event in events] == ["failure", "failure"]
+    assert events[0].error == "HTTP 503"
+
+
+def test_sync_raise_for_status_false_429_counts_as_circuit_failure() -> None:
+    """429 表示后端过载, 即使不抛异常也要计入熔断失败."""
+
+    def handler(request: Any) -> Any:
+        return httpx.Response(429, text="slow down")
+
+    events: list[Any] = []
+    meta = HttpxMeta(
+        base_url="https://svc.test",
+        retry=RetryPolicy(attempts=1),
+        raise_for_status=False,
+        circuit=CircuitConfig(failure_threshold=1),
+    )
+    with HttpxClient(meta, transport=httpx.MockTransport(handler)) as client:
+        client.set_observer(events.append)
+        assert client.get("/x").status_code == 429
+        assert client.breaker.state is CircuitState.OPEN
+    assert events[-1].outcome == "failure"
+    assert events[-1].error == "HTTP 429"
+
+
+def test_sync_raise_for_status_false_4xx_is_not_backend_failure() -> None:
+    """普通 4xx 说明后端已响应, 不能触发熔断."""
+
+    def handler(request: Any) -> Any:
+        return httpx.Response(400, text="bad request")
+
+    events: list[Any] = []
+    meta = HttpxMeta(
+        base_url="https://svc.test",
+        retry=RetryPolicy(attempts=1),
+        raise_for_status=False,
+        circuit=CircuitConfig(failure_threshold=1),
+    )
+    with HttpxClient(meta, transport=httpx.MockTransport(handler)) as client:
+        client.set_observer(events.append)
+        assert client.get("/x").status_code == 400
+        assert client.breaker.state is CircuitState.CLOSED
+    assert events[-1].outcome == "success"
+
+
+def test_sync_stream_raise_for_status_false_5xx_counts_as_circuit_failure() -> None:
+    """流式 5xx 在 raise_for_status=False 时同样计入熔断与失败指标."""
+
+    def handler(request: Any) -> Any:
+        return httpx.Response(502, stream=httpx.ByteStream(b"bad gateway"))
+
+    events: list[Any] = []
+    meta = HttpxMeta(
+        base_url="https://svc.test",
+        retry=RetryPolicy(attempts=1),
+        raise_for_status=False,
+        circuit=CircuitConfig(failure_threshold=1),
+    )
+    with HttpxClient(meta, transport=httpx.MockTransport(handler)) as client:
+        client.set_observer(events.append)
+        with client.stream("GET", "/x") as response:
+            assert response.status_code == 502
+        assert client.breaker.state is CircuitState.OPEN
+    assert events[-1].outcome == "failure"
+    assert events[-1].error == "HTTP 502"
+
+
+async def test_async_raise_for_status_false_5xx_counts_as_circuit_failure() -> None:
+    """异步路径与同步一致: 返回的 5xx 计入熔断失败与失败指标."""
+
+    def handler(request: Any) -> Any:
+        return httpx.Response(503, text="down")
+
+    events: list[Any] = []
+    meta = HttpxMeta(
+        base_url="https://svc.test",
+        retry=RetryPolicy(attempts=1),
+        raise_for_status=False,
+        circuit=CircuitConfig(failure_threshold=1),
+    )
+    client = HttpxAsyncClient(meta, transport=httpx.MockTransport(handler))
+    try:
+        client.set_observer(events.append)
+        assert (await client.get("/x")).status_code == 503
+        assert client.breaker.state is CircuitState.OPEN
+    finally:
+        await client.aclose()
+    assert events[-1].outcome == "failure"
+    assert events[-1].error == "HTTP 503"
+
+
 def test_circuit_breaker_opens_after_failures() -> None:
     def handler(request: Any) -> Any:
         return httpx.Response(500, text="boom")
@@ -280,6 +428,33 @@ async def test_async_pool_timeout_is_not_retried_nor_counted_by_circuit() -> Non
     finally:
         await client.aclose()
     assert calls == 1
+
+
+def test_local_url_error_is_not_retried_nor_counted_by_circuit() -> None:
+    """本地 URL 构造错误按配置错误上报：不重试，也不计入熔断失败."""
+    meta = HttpxMeta(retry=_no_backoff(), circuit=CircuitConfig(failure_threshold=1))
+    client = HttpxClient(meta)
+    try:
+        # base_url 为空时的相对路径由 httpx 在发出请求前拒绝（UnsupportedProtocol）.
+        with pytest.raises(ClientConfigError):
+            client.get("/relative")
+        assert client.breaker.state is CircuitState.CLOSED
+        assert client.breaker.snapshot()["failures"] == 0
+    finally:
+        client.close()
+
+
+async def test_async_local_url_error_is_not_retried_nor_counted_by_circuit() -> None:
+    """异步路径与同步语义一致."""
+    meta = HttpxMeta(retry=_no_backoff(), circuit=CircuitConfig(failure_threshold=1))
+    client = HttpxAsyncClient(meta)
+    try:
+        with pytest.raises(ClientConfigError):
+            await client.get("/relative")
+        assert client.breaker.state is CircuitState.CLOSED
+        assert client.breaker.snapshot()["failures"] == 0
+    finally:
+        await client.aclose()
 
 
 def test_error_message_hides_query_only_relative_url() -> None:
@@ -404,3 +579,142 @@ async def test_async_close_cancellation_keeps_client_reference() -> None:
     await client.aclose()
     assert client.closed is True
     assert client._client is None
+
+
+async def test_async_close_during_request_is_local_state_error_without_retry() -> None:
+    """异步在途请求与关闭重叠时与同步语义一致：不重试、不计入熔断."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class AsyncClosingTransport:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def handle_async_request(self, request: Any) -> Any:
+            self.calls += 1
+            entered.set()
+            await release.wait()
+            raise RuntimeError("client closed")
+
+        async def aclose(self) -> None:
+            release.set()
+
+    transport = AsyncClosingTransport()
+    meta = HttpxMeta(
+        base_url="https://svc.test",
+        retry=_no_backoff(),
+        circuit=CircuitConfig(failure_threshold=1),
+    )
+    client = HttpxAsyncClient(meta, transport=transport)
+    task = asyncio.create_task(client.get("/x"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        await client.aclose()
+        with pytest.raises(ClientStateError):
+            await task
+        assert transport.calls == 1
+        assert client.breaker.snapshot()["failures"] == 0
+        with pytest.raises(ClientStateError):
+            await client.get("/x")
+        assert transport.calls == 1
+    finally:
+        release.set()
+        await client.aclose()
+
+
+async def test_async_cancelled_request_is_reported_as_cancelled_not_failure() -> None:
+    """调用方取消请求时指标记为 cancelled, 不能污染失败率."""
+    entered = asyncio.Event()
+
+    class HangingTransport:
+        async def handle_async_request(self, request: Any) -> Any:
+            entered.set()
+            await asyncio.Event().wait()  # 永不返回，只能被取消
+            raise AssertionError("unreachable")
+
+        async def aclose(self) -> None:
+            pass
+
+    events: list[Any] = []
+    meta = HttpxMeta(base_url="https://svc.test", retry=RetryPolicy(attempts=1))
+    client = HttpxAsyncClient(meta, transport=HangingTransport())
+    try:
+        client.set_observer(events.append)
+        task = asyncio.create_task(client.get("/x"))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        await client.aclose()
+
+    assert events[-1].outcome == "cancelled"
+    assert client.breaker.state is CircuitState.CLOSED
+
+
+class _RaisingLogger:
+    """所有日志方法都抛异常，模拟坏 handler；日志必须是旁路."""
+
+    def debug(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("log handler failed")
+
+    def info(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("log handler failed")
+
+    def warning(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("log handler failed")
+
+    def exception(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("log handler failed")
+
+
+def test_sync_logger_failure_does_not_change_request_result() -> None:
+    """日志 handler 抛异常不能把 200 响应变成异常."""
+
+    def handler(request: Any) -> Any:
+        return httpx.Response(200, json={"ok": True})
+
+    meta = HttpxMeta(base_url="https://svc.test")
+    client = HttpxClient(meta, logger=_RaisingLogger(), transport=httpx.MockTransport(handler))
+    try:
+        response = client.get("/x")
+        assert response.status_code == 200
+    finally:
+        client.close()
+
+
+def test_sync_logger_failure_does_not_abort_retry() -> None:
+    """重试日志抛异常不能中止重试，也不能改变熔断记账."""
+    calls = 0
+
+    def handler(request: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503 if calls == 1 else 200)
+
+    meta = HttpxMeta(
+        base_url="https://svc.test",
+        retry=_no_backoff(),
+        circuit=CircuitConfig(failure_threshold=1),
+    )
+    client = HttpxClient(meta, logger=_RaisingLogger(), transport=httpx.MockTransport(handler))
+    try:
+        assert client.get("/x").status_code == 200
+    finally:
+        client.close()
+    assert calls == 2
+
+
+async def test_async_logger_failure_does_not_change_request_result() -> None:
+    """异步路径与同步语义一致：日志异常不改变返回结果与重试."""
+
+    def handler(request: Any) -> Any:
+        return httpx.Response(200, json={"ok": True})
+
+    meta = HttpxMeta(base_url="https://svc.test")
+    client = HttpxAsyncClient(meta, logger=_RaisingLogger(), transport=httpx.MockTransport(handler))
+    try:
+        response = await client.get("/x")
+        assert response.status_code == 200
+    finally:
+        await client.aclose()

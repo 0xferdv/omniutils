@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from collections.abc import Iterator
@@ -271,10 +272,25 @@ class HttpxClient(SyncClientRegistry, _HttpxShared):
         try:
             response = self._request(method, url, retry=retry, **kwargs)
         except BaseException as err:
-            outcome = "circuit_open" if isinstance(err, ClientCircuitOpenError) else "failure"
+            if isinstance(err, asyncio.CancelledError):
+                # 与 `_observed()` 口径一致：取消不是后端失败，不污染失败率.
+                outcome = "cancelled"
+            elif isinstance(err, ClientCircuitOpenError):
+                outcome = "circuit_open"
+            else:
+                outcome = "failure"
             self._emit(operation, outcome, duration=time.perf_counter() - started, error=type(err).__name__)
             raise
-        self._emit(operation, "success", duration=time.perf_counter() - started)
+        if self._status_is_failure(response.status_code):
+            # raise_for_status=False 时 5xx/429 以返回值形式出现，指标仍要如实记为失败.
+            self._emit(
+                operation,
+                "failure",
+                duration=time.perf_counter() - started,
+                error=f"HTTP {response.status_code}",
+            )
+        else:
+            self._emit(operation, "success", duration=time.perf_counter() - started)
         return response
 
     def _request(self, method: str, url: str, *, retry: bool | None = None, **kwargs: Any) -> httpx.Response:
@@ -308,14 +324,15 @@ class HttpxClient(SyncClientRegistry, _HttpxShared):
             # 文件对象、生成器与迭代器只能消费一次；重试会用已被读空的请求体
             # 再发一次，服务端可能返回 2xx，形成静默数据损坏.
             if retry:
-                self._logger.warning(
-                    "%s %s has a non-replayable body; retries are disabled",
-                    method,
-                    redact_url(url),
-                )
+                with suppress(Exception):  # 日志是旁路：handler 异常不能改变请求行为
+                    self._logger.warning(
+                        "%s %s has a non-replayable body; retries are disabled",
+                        method,
+                        redact_url(url),
+                    )
             attempts = 1
         client = self._ensure_client()
-        with self._operation() as generation, self._breaker.guard(failure_on=_DEFAULT_FAILURE_ON):
+        with self._operation() as generation, self._breaker.guard(failure_on=_DEFAULT_FAILURE_ON) as outcome:
             attempt = 0
             while True:
                 attempt += 1
@@ -360,13 +377,17 @@ class HttpxClient(SyncClientRegistry, _HttpxShared):
                     time.sleep(delay)
                     continue
                 self._check_response(response, method)
-                self._logger.debug(
-                    "%s %s -> %d（%.0f ms）",
-                    method,
-                    redact_url(response.url),
-                    response.status_code,
-                    (time.perf_counter() - started) * 1000,
-                )
+                if self._status_is_failure(response.status_code):
+                    # raise_for_status=False 时 5xx/429 不抛异常，仍需让熔断器看到后端失败.
+                    outcome.mark_failure()
+                with suppress(Exception):  # 日志是旁路：handler 异常不能改变返回结果
+                    self._logger.debug(
+                        "%s %s -> %d（%.0f ms）",
+                        method,
+                        redact_url(response.url),
+                        response.status_code,
+                        (time.perf_counter() - started) * 1000,
+                    )
                 return response
 
     def get(self, url: str, *, retry: bool | None = None, **kwargs: Any) -> httpx.Response:
@@ -512,7 +533,7 @@ class HttpxClient(SyncClientRegistry, _HttpxShared):
         进入与退出都经过上下文管理器，确保连接在异常路径上也会释放.
 
         Args:
-            method (str): HTTP 方法，内部统一转大写.
+            method (str): HTTP 方法，内部统一转大写；空串会报配置错误.
             url (str): 相对 `base_url` 的路径或绝对 URL.
             **kwargs: 原样传给 `httpx` 的参数.
 
@@ -523,10 +544,17 @@ class HttpxClient(SyncClientRegistry, _HttpxShared):
             无直接返回值；响应对象通过 `Yields` 产出.
 
         Raises:
+            ClientConfigError: 方法为空或缺少 `httpx` 依赖.
             ClientError: 建立流或检查状态码失败时的映射异常.
             ClientCircuitOpenError: 熔断器打开.
         """
-        with self._observed(str(method).upper()), self._stream(method, url, **kwargs) as response:
+        method = str(method).upper()
+        if not method:
+            raise ClientConfigError("HTTP method must not be empty")
+        with self._observed(method) as note, self._stream(method, url, **kwargs) as response:
+            if self._status_is_failure(response.status_code):
+                # raise_for_status=False 时返回的 5xx/429 也要在指标里体现为失败.
+                note.mark_failure(f"HTTP {response.status_code}")
             yield response
 
     @contextmanager
@@ -553,7 +581,11 @@ class HttpxClient(SyncClientRegistry, _HttpxShared):
         method = str(method).upper()
         httpx = _load_httpx()
         client = self._ensure_client()
-        with self._operation() as generation, self._breaker.guard(failure_on=_DEFAULT_FAILURE_ON), ExitStack() as stack:
+        with (
+            self._operation() as generation,
+            self._breaker.guard(failure_on=_DEFAULT_FAILURE_ON) as outcome,
+            ExitStack() as stack,
+        ):
             try:
                 response = stack.enter_context(client.stream(method, url, **kwargs))
                 # 流式响应尚未读取，直接访问 `.text` 会抛 ResponseNotRead；
@@ -564,6 +596,9 @@ class HttpxClient(SyncClientRegistry, _HttpxShared):
                     else None
                 )
                 self._check_response(response, method, body=body)
+                if self._status_is_failure(response.status_code):
+                    # raise_for_status=False 时 5xx/429 以返回值形式出现，仍需计入熔断失败.
+                    outcome.mark_failure()
             except ClientError as err:
                 self._check_operation(generation, err)
                 raise

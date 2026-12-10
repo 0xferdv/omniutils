@@ -89,6 +89,9 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
         self._lock = asyncio.Lock()
         self._client: httpx.AsyncClient | None = None
         self._closed = False
+        self._closing = False
+        # 与同步实现一致：关闭动作推进世代，用于识别与关闭重叠的在途请求.
+        self._generation = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pid: int | None = None
         self._started = False
@@ -234,13 +237,13 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
         self._ensure_loop()
         client = self._client
         if client is not None:
-            if self._closed:
+            if self._closed or self._closing:
                 raise ClientStateError(f"{type(self).__name__} is closed")
             # 注入或已建好的客户端也要标记 `started`，否则健康检查会误报未启动.
             self._started = True
             return client
         async with self._lock:
-            if self._closed:
+            if self._closed or self._closing:
                 raise ClientStateError("HttpxAsyncClient is closed")
             if self._client is None:
                 httpx = _load_httpx()
@@ -250,6 +253,22 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
                 self._client = httpx.AsyncClient(**kwargs)
             self._started = True
             return self._client
+
+    def _check_operation(self, generation: int, cause: BaseException | None = None) -> None:
+        """若请求期间发生关闭动作，转成不可重试的本地状态错误.
+
+        与同步实现一致：`_generation` 只在事件循环线程内、`_lock` 下修改，
+        请求也运行在同一循环，读取计数无需再加锁.
+
+        Args:
+            generation (int): 请求开始时记录的关闭世代.
+            cause (BaseException | None): 触发检查的原始异常.
+
+        Raises:
+            ClientStateError: 请求与关闭动作重叠.
+        """
+        if self._generation != generation or self._closed or self._closing:
+            raise ClientStateError("HttpxAsyncClient was closed during the operation") from cause
 
     async def request(self, method: str, url: str, *, retry: bool | None = None, **kwargs: Any) -> httpx.Response:
         """发送一次异步 HTTP 请求.
@@ -285,10 +304,25 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
         try:
             response = await self._request(method, url, retry=retry, **kwargs)
         except BaseException as err:
-            outcome = "circuit_open" if isinstance(err, ClientCircuitOpenError) else "failure"
+            if isinstance(err, asyncio.CancelledError):
+                # 取消不是后端失败：与 `_observed()` 口径一致，避免污染失败率.
+                outcome = "cancelled"
+            elif isinstance(err, ClientCircuitOpenError):
+                outcome = "circuit_open"
+            else:
+                outcome = "failure"
             self._emit(operation, outcome, duration=time.perf_counter() - started, error=type(err).__name__)
             raise
-        self._emit(operation, "success", duration=time.perf_counter() - started)
+        if self._status_is_failure(response.status_code):
+            # raise_for_status=False 时 5xx/429 以返回值形式出现，指标仍要如实记为失败.
+            self._emit(
+                operation,
+                "failure",
+                duration=time.perf_counter() - started,
+                error=f"HTTP {response.status_code}",
+            )
+        else:
+            self._emit(operation, "success", duration=time.perf_counter() - started)
         return response
 
     async def _request(self, method: str, url: str, *, retry: bool | None = None, **kwargs: Any) -> httpx.Response:
@@ -322,24 +356,32 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
         if attempts > 1 and not _replayable_request_body(kwargs):
             # 文件对象、生成器与异步迭代器只能消费一次；重试会发送截断或空体.
             if retry:
-                self._logger.warning(
-                    "%s %s has a non-replayable body; retries are disabled",
-                    method,
-                    redact_url(url),
-                )
+                with suppress(Exception):  # 日志是旁路：handler 异常不能改变请求行为
+                    self._logger.warning(
+                        "%s %s has a non-replayable body; retries are disabled",
+                        method,
+                        redact_url(url),
+                    )
             attempts = 1
         client = await self._ensure_client()
-        async with self._breaker.async_guard(failure_on=_DEFAULT_FAILURE_ON):
+        async with self._lock:
+            if self._closed or self._closing:
+                raise ClientStateError("HttpxAsyncClient is closed")
+            generation = self._generation
+        async with self._breaker.async_guard(failure_on=_DEFAULT_FAILURE_ON) as outcome:
             attempt = 0
             while True:
                 attempt += 1
                 started = time.perf_counter()
                 try:
                     response = await client.request(method, url, **kwargs)
-                except ClientError:
+                except ClientError as err:
+                    self._check_operation(generation, err)
                     raise
                 except Exception as err:
+                    self._check_operation(generation, err)
                     mapped = self._map_error(err, method, url)
+                    self._check_operation(generation, err)
                     if attempt >= attempts or not self._retryable(mapped):
                         raise mapped from err
                     delay = self._meta.retry.delay(attempt)
@@ -368,13 +410,17 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
                     await asyncio.sleep(delay)
                     continue
                 self._check_response(response, method)
-                self._logger.debug(
-                    "%s %s -> %d（%.0f ms）",
-                    method,
-                    redact_url(response.url),
-                    response.status_code,
-                    (time.perf_counter() - started) * 1000,
-                )
+                if self._status_is_failure(response.status_code):
+                    # raise_for_status=False 时 5xx/429 不抛异常，仍需让熔断器看到后端失败.
+                    outcome.mark_failure()
+                with suppress(Exception):  # 日志是旁路：handler 异常不能改变返回结果
+                    self._logger.debug(
+                        "%s %s -> %d（%.0f ms）",
+                        method,
+                        redact_url(response.url),
+                        response.status_code,
+                        (time.perf_counter() - started) * 1000,
+                    )
                 return response
 
     async def get(self, url: str, *, retry: bool | None = None, **kwargs: Any) -> httpx.Response:
@@ -519,7 +565,7 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
         进入与退出都经过异步上下文管理器，异常路径同样会释放响应.
 
         Args:
-            method (str): HTTP 方法，内部统一转大写.
+            method (str): HTTP 方法，内部统一转大写；空串会报配置错误.
             url (str): 相对 `base_url` 的路径或绝对 URL.
             **kwargs: 原样传给 `httpx` 的参数.
 
@@ -530,11 +576,18 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
             无直接返回值；响应对象通过 `Yields` 产出.
 
         Raises:
+            ClientConfigError: 方法为空或缺少 `httpx` 依赖.
             ClientError: 建立流或检查状态码失败时的映射异常.
             ClientCircuitOpenError: 熔断器打开.
             asyncio.CancelledError: 调用方取消，原样传播.
         """
-        async with self._aobserved(str(method).upper()), self._stream(method, url, **kwargs) as response:
+        method = str(method).upper()
+        if not method:
+            raise ClientConfigError("HTTP method must not be empty")
+        async with self._aobserved(method) as note, self._stream(method, url, **kwargs) as response:
+            if self._status_is_failure(response.status_code):
+                # raise_for_status=False 时返回的 5xx/429 也要在指标里体现为失败.
+                note.mark_failure(f"HTTP {response.status_code}")
             yield response
 
     @asynccontextmanager
@@ -562,7 +615,10 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
         method = str(method).upper()
         httpx = _load_httpx()
         client = await self._ensure_client()
-        async with self._breaker.async_guard(failure_on=_DEFAULT_FAILURE_ON), AsyncExitStack() as stack:
+        async with (
+            self._breaker.async_guard(failure_on=_DEFAULT_FAILURE_ON) as outcome,
+            AsyncExitStack() as stack,
+        ):
             try:
                 response = await stack.enter_async_context(client.stream(method, url, **kwargs))
                 # 异步流式响应尚未读取，直接访问 `.text` 会抛 ResponseNotRead；
@@ -573,6 +629,9 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
                     else None
                 )
                 self._check_response(response, method, body=body)
+                if self._status_is_failure(response.status_code):
+                    # raise_for_status=False 时 5xx/429 以返回值形式出现，仍需计入熔断失败.
+                    outcome.mark_failure()
             except ClientError:
                 raise
             except Exception as err:
@@ -610,11 +669,17 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
         if self._closed:
             return
         async with self._lock:
-            if self.closed:
+            if self._closed or self._closing:
                 return
-            self._closed = True
+            # 先推进世代并标记关闭中：与本次关闭重叠的在途请求会收到
+            # ClientStateError，而不是对已关闭的连接池重试.
+            self._closing = True
+            self._generation += 1
             client = self._client
         if client is None:
+            async with self._lock:
+                self._closed = True
+                self._closing = False
             return
         try:
             await client.aclose()
@@ -623,10 +688,13 @@ class HttpxAsyncClient(AsyncClientRegistry, _HttpxShared):
                 if self._client is None:
                     self._client = client
                 self._closed = False
+                self._closing = False
             raise
         async with self._lock:
             if self._client is client:
                 self._client = None
+            self._closed = True
+            self._closing = False
 
     async def __aenter__(self) -> Self:
         """进入异步上下文时启动并返回资源.

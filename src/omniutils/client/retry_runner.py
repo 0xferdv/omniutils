@@ -17,9 +17,23 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 from omniutils.client.resilience import DEFAULT_RETRY_ON, RetryPolicy, retry_async, retry_sync
 from omniutils.utils.protocols import LoggerLike
+
+
+def _effective_policy(policy: RetryPolicy, attempts: int) -> RetryPolicy:
+    """返回以显式 `attempts` 为准的策略副本.
+
+    参数：`policy` 是调用方配置的策略；`attempts` 是本次调用的尝试次数上限。
+    返回：二者次数一致时原样返回，否则返回替换了 `attempts` 的副本。
+    原因：`retry_sync()`/`retry_async()` 只读取策略里的次数，若直接透传，
+    显式传入的 `attempts`（例如客户端按配置裁剪后的次数）会被静默忽略。
+    """
+    if policy.attempts == attempts:
+        return policy
+    return replace(policy, attempts=attempts)
 
 
 def run_sync[T](
@@ -57,7 +71,7 @@ def run_sync[T](
         return invoke()
     return retry_sync(
         invoke,
-        policy=policy,
+        policy=_effective_policy(policy, attempts),
         logger=logger,
         operation=operation,
         retry_on=retry_on,
@@ -100,7 +114,7 @@ async def run_async[T](
         return await invoke()
     return await retry_async(
         invoke,
-        policy=policy,
+        policy=_effective_policy(policy, attempts),
         logger=logger,
         operation=operation,
         retry_on=retry_on,

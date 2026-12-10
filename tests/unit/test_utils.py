@@ -27,6 +27,15 @@ def test_require_text_rejects_empty_and_control_characters() -> None:
         require_text("a\x85b", "field")
 
 
+def test_require_text_rejects_invisible_unicode_format_characters() -> None:
+    """双向控制、零宽与行分隔字符会伪造日志显示，配置值里一律拒绝."""
+    for code in (0x202E, 0x200B, 0x2066, 0x2069, 0x2028, 0xFEFF):
+        with pytest.raises(ValidationError):
+            require_text(f"a{chr(code)}b", "field")
+    # 正常中文与可见符号不受影响.
+    assert require_text("队列-名称_1", "field") == "队列-名称_1"
+
+
 def test_require_int_rejects_bool_and_bounds() -> None:
     """bool 不算整数，越界值直接拒绝."""
     assert require_int(3, "field", minimum=1, maximum=5) == 3

@@ -24,12 +24,14 @@ import logging
 import math
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Final, Self, cast
 
 from omniutils.scheduler.guard import TaskGuard
 from omniutils.scheduler.schedule import Schedule
-from omniutils.scheduler.scheduler import Overlap, SchedulerStats
+from omniutils.scheduler.scheduler import _MISFIRE_TOLERANCE, Overlap, SchedulerStats
+from omniutils.utils.callables import is_generator_fun
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,9 @@ _QUEUE_RETRY_DELAY: Final[float] = 1.0
 
 # 墙钟回拨检测容差.
 _CLOCK_EPSILON: Final[float] = 1e-9
+
+# 关停超时取消调度循环后，等待其完成取消的最长真实秒数.
+_LOOP_CANCEL_GRACE: Final[float] = 1.0
 
 _OVERLAP_MODES: Final[frozenset[str]] = frozenset(("skip", "queue", "replace"))
 
@@ -274,6 +279,9 @@ class AsyncScheduler:
         self._tasks: list[_AsyncTask] = []
         self._workers: list[asyncio.Task[None]] = []
         self._loop_task: asyncio.Task[None] | None = None
+        # 专属单线程执行器：表达式计算不能与默认执行器里的业务阻塞 I/O 抢线程，
+        # 否则自定义 `next_after` 会被长任务拖慢，触发时间整体后移.
+        self._plan_executor: ThreadPoolExecutor | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._started = False
         self._stopping = False
@@ -291,6 +299,7 @@ class AsyncScheduler:
         self._guard_errors = 0
         self._schedule_errors = 0
         self._stuck = 0
+        self._misfires = 0
 
     def add(
         self,
@@ -315,7 +324,7 @@ class AsyncScheduler:
         Raises:
             ValueError: 名称为空或重复、`next_after` 返回非法值，
                 或表达式在可预见范围内不会触发.
-            TypeError: `schedule` 或 `func` 不可调用.
+            TypeError: `schedule` 或 `func` 不可调用，或 `func` 是生成器/异步生成器函数.
             RuntimeError: 调度器已停止，或已启动后从其它事件循环调用.
 
         设计逻辑：首次触发时刻在注册时同步计算，因此 `add()` 可能被自定义表达式阻塞；
@@ -327,6 +336,9 @@ class AsyncScheduler:
             raise TypeError("schedule must provide a callable next_after(now)")
         if not callable(func):
             raise TypeError("task func must be callable")
+        if is_generator_fun(func):
+            # 生成器/异步生成器调用后只得到未迭代的对象，任务体根本不会执行.
+            raise TypeError("AsyncScheduler task func must not be a generator function")
         self._ensure_loop()
         if self._stopping:
             raise RuntimeError("scheduler is stopped; cannot add new tasks")
@@ -359,6 +371,7 @@ class AsyncScheduler:
             RuntimeError: 不在事件循环中调用，或已经启动/停止.
 
         设计逻辑：所有任务都保存强引用，避免被垃圾回收；
+        同时创建专属单线程执行器计算触发表达式，不占用默认执行器；
         调度任务与工作任务都不是 daemon 概念，事件循环关闭前必须 `await stop()`，
         否则在途任务会随循环关闭被取消.
         """
@@ -370,6 +383,10 @@ class AsyncScheduler:
         self._loop = loop
         self._started = True
         self._last_wall = self._wall_time()
+        self._plan_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="omniutils-scheduler-plan",
+        )
         self._workers = [
             loop.create_task(self._worker(), name=f"omniutils-async-scheduler-worker-{index}")
             for index in range(self._max_workers)
@@ -395,6 +412,7 @@ class AsyncScheduler:
             2. 不要在用户任务内部调用 `stop()`：该任务本身属于在途条目，
                等待会持续到超时.
             3. 关停超时使用事件循环的真实时钟，不受注入的调度时钟影响.
+            4. 可重复调用；调度任务已被外部取消（例如事件循环关停）时仍正常返回.
 
         设计逻辑：先设置停止标记并唤醒调度任务，再等待调度任务退出；
         之后等待 `in_flight` 归零，最后尽力等待工作任务自行结束.
@@ -412,11 +430,7 @@ class AsyncScheduler:
 
         if self._loop_task is not None:
             remaining = max(0.0, deadline - loop.time())
-            try:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._loop_task, timeout=remaining)
-            except Exception:  # 关停路径记录内部错误后继续；取消仍向上传播
-                logger.exception("scheduler loop failed during shutdown")
+            await self._await_loop_task(remaining)
 
         remaining = max(0.0, deadline - loop.time())
         if self._in_flight > 0 and remaining > 0:
@@ -427,6 +441,50 @@ class AsyncScheduler:
         remaining = max(0.0, deadline - loop.time())
         if self._in_flight == 0 and remaining > 0 and self._workers:
             await asyncio.wait(self._workers, timeout=remaining)
+        self._shutdown_plan_executor()
+
+    def _shutdown_plan_executor(self) -> None:
+        """停止规划执行器；正在运行的表达式计算允许自然结束.
+
+        Returns:
+            None: 无返回值.
+
+        设计逻辑：`wait=False` 避免事件循环等待可能阻塞的用户表达式；
+        未提交的任务直接取消，已运行的任务在后台线程结束后自然退出.
+        """
+        executor = self._plan_executor
+        self._plan_executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    async def _await_loop_task(self, remaining: float) -> None:
+        """在期限内等待调度循环退出，超时或已被取消都不向调用方抛错.
+
+        Args:
+            remaining (float): 剩余等待秒数，非负.
+
+        Returns:
+            None: 无返回值；最多等待 `remaining + _LOOP_CANCEL_GRACE` 秒.
+
+        设计逻辑：`asyncio.wait` 不会在超时时取消任务，也不会把已被取消的
+        任务重新抛给等待者；原始 `wait_for` 在超时取消任务后，第二次
+        `stop()` 会把 `CancelledError` 抛给调用方，破坏关停幂等性.
+        超时仍取消调度任务以停止投递，并用有界宽限期等待取消落地.
+        """
+        loop_task = self._loop_task
+        if loop_task is None:
+            return
+        done, _ = await asyncio.wait({loop_task}, timeout=remaining)
+        if not done:
+            loop_task.cancel()
+            await asyncio.wait({loop_task}, timeout=_LOOP_CANCEL_GRACE)
+            return
+        try:
+            loop_task.result()
+        except asyncio.CancelledError:
+            pass  # 外部取消（例如事件循环关停）不是 stop 的失败
+        except Exception:  # 关停路径记录内部错误后继续
+            logger.exception("scheduler loop failed during shutdown")
 
     def stats(self) -> SchedulerStats:
         """返回当前统计快照.
@@ -452,6 +510,7 @@ class AsyncScheduler:
             guard_errors=self._guard_errors,
             schedule_errors=self._schedule_errors,
             stuck=self._stuck,
+            misfires=self._misfires,
         )
 
     def _ensure_loop(self) -> None:
@@ -523,7 +582,7 @@ class AsyncScheduler:
                 for task in self._tasks
                 if task.next_due <= self._clock_now(task, now_mono, now_wall)
             ]
-            plans = await asyncio.to_thread(self._plan_tasks, due)
+            plans = await self._plan_in_executor(due) if due else []
             for task, now, next_due in plans:
                 self._fire(task, now, next_due)
             if self._stopping:
@@ -558,7 +617,9 @@ class AsyncScheduler:
             now_wall,
         )
         wall_tasks = [(task, now_wall) for task in list(self._tasks) if task.uses_wall_clock]
-        plans = await asyncio.to_thread(self._plan_tasks, wall_tasks)
+        if not wall_tasks:
+            return
+        plans = await self._plan_in_executor(wall_tasks)
         for task, _now, next_due in plans:
             if math.isinf(next_due):
                 # 回拨重算失败时同样移除任务，避免留下永久静默的僵尸条目.
@@ -608,6 +669,31 @@ class AsyncScheduler:
             return math.inf
         return value
 
+    async def _plan_in_executor(
+        self,
+        entries: list[tuple[_AsyncTask, float]],
+    ) -> list[tuple[_AsyncTask, float, float]]:
+        """在专属工作线程批量计算下一次触发.
+
+        Args:
+            entries (list[tuple[_AsyncTask, float]]): 任务与计算时使用的时钟读数.
+
+        Returns:
+            list[tuple[_AsyncTask, float, float]]: 任务、时钟读数与下一轮触发时刻.
+
+        Raises:
+            RuntimeError: 调度器未启动时执行器不存在.
+
+        设计逻辑：自定义 `next_after` 可能阻塞，必须离开事件循环；
+        使用专属单线程执行器而不是默认执行器，避免与业务 `to_thread`、
+        守卫阻塞 I/O 争抢线程，导致触发时间被无关任务拖后.
+        """
+        executor = self._plan_executor
+        if executor is None:
+            raise RuntimeError("AsyncScheduler is not started")
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(executor, self._plan_tasks, entries)
+
     def _plan_tasks(self, entries: list[tuple[_AsyncTask, float]]) -> list[tuple[_AsyncTask, float, float]]:
         """在工作线程批量计算下一次触发，保持到期快照的计算顺序.
 
@@ -635,10 +721,14 @@ class AsyncScheduler:
 
         设计逻辑：只有成功入队才移除一次性任务，否则延迟重试，
         避免队列满导致 `Delay` 永久丢失.
+        `now` 明显晚于原定触发时刻时只记 misfire，错过的周期不补跑：
+        事件循环被长任务占用后，一轮触发合并为当前时刻的一次执行.
         本方法只在事件循环内调用，不再执行用户表达式.
         """
         if self._stopping:
             return
+        if now - task.next_due > _MISFIRE_TOLERANCE:
+            self._misfires += 1
         task.next_due = next_due
         submitted = self._submit(task)
         if math.isinf(next_due):

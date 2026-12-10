@@ -38,6 +38,9 @@ _RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 _HTTP_CLIENT_ERROR_STATUS = 400
 _HTTP_SERVER_ERROR_STATUS = 500
 
+# 429 表示后端过载：即使不抛异常也要计为后端失败.
+_HTTP_TOO_MANY_REQUESTS_STATUS = 429
+
 _DEFAULT_FAILURE_ON = (ClientConnectionError, ClientTimeoutError, ClientServerError)
 
 

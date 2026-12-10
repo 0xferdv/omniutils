@@ -344,6 +344,62 @@ def test_close_named_does_not_remove_replacement_registered_during_close() -> No
     assert _FakeClient.instances() == {"a": replacement}
 
 
+def test_concurrent_close_named_waits_for_shared_task() -> None:
+    """第二个同步关闭调用必须等待同一个关闭任务, 不能在资源仍开放时返回."""
+    client = _FakeClient.init(meta=1, name="a")
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_close() -> None:
+        entered.set()
+        release.wait(2.0)
+        client._closed = True
+
+    client.close = slow_close  # type: ignore[method-assign]
+    first = threading.Thread(target=lambda: _FakeClient.close_named("a"))
+    first.start()
+    assert entered.wait(2.0)
+    second = threading.Thread(target=lambda: _FakeClient.close_named("a"))
+    second.start()
+    second.join(timeout=0.2)
+    blocked = second.is_alive()
+    release.set()
+    first.join(2.0)
+    second.join(2.0)
+
+    assert blocked
+    assert client._closed is True
+    assert _FakeClient.instances() == {}
+
+
+def test_close_all_joins_in_progress_close() -> None:
+    """close_all 不能跳过已有关闭任务, 必须等待其结束."""
+    client = _FakeClient.init(meta=1, name="a")
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_close() -> None:
+        entered.set()
+        release.wait(2.0)
+        client._closed = True
+
+    client.close = slow_close  # type: ignore[method-assign]
+    first = threading.Thread(target=lambda: _FakeClient.close_named("a"))
+    first.start()
+    assert entered.wait(2.0)
+    closing_all = threading.Thread(target=_FakeClient.close_all)
+    closing_all.start()
+    closing_all.join(timeout=0.2)
+    blocked = closing_all.is_alive()
+    release.set()
+    first.join(2.0)
+    closing_all.join(2.0)
+
+    assert blocked
+    assert client._closed is True
+    assert _FakeClient.instances() == {}
+
+
 async def test_async_close_named_failure_keeps_entry() -> None:
     """异步关闭失败包装为 ClientStateError, 条目保留以便重试."""
     client = _FakeAsyncClient.init(meta=1, name="a")
@@ -755,3 +811,39 @@ async def test_async_use_registry_state_isolates_names() -> None:
     finally:
         assert _FakeAsyncClient.use_registry_state(original) is isolated
     assert _FakeAsyncClient.instances() == {"shared": shared}
+
+
+def test_sync_registry_close_wait_ignores_superseded_generation() -> None:
+    """等待关闭期间新一代关闭开始时，旧事件的结果不得被误读成成功或失败."""
+    from omniutils.client.registry.state import SyncEntry
+
+    state = SyncRegistryState()
+    entry = SyncEntry(client=object())
+    state.entries["n"] = entry
+    old_event = threading.Event()
+    entry.close_event = old_event
+    entry.close_error = RuntimeError("first close failed")
+    # leader1 失败并唤醒等待者.
+    old_event.set()
+    # 在 follower 读取结果前，leader2 开始新一轮关闭并重置共享结果字段.
+    new_event = threading.Event()
+    entry.close_event = new_event
+    entry.close_error = None
+
+    closed, error, next_event = SyncClientRegistry._wait_close_round(state, "n", entry, old_event, 0)
+    assert closed is True
+    assert error is None
+    assert next_event is new_event
+
+    # 新一代失败后，等待新事件能读到这一代的错误.
+    entry.close_error = RuntimeError("second close failed")
+    new_event.set()
+    closed, error, next_event = SyncClientRegistry._wait_close_round(state, "n", entry, new_event, 0)
+    assert closed is True
+    assert isinstance(error, RuntimeError)
+    assert next_event is None
+
+    # 条目被移除（成功关闭或被显式放弃）后，旧事件只表示闭环结束.
+    state.entries.clear()
+    closed, error, next_event = SyncClientRegistry._wait_close_round(state, "n", entry, old_event, 0)
+    assert (closed, error, next_event) == (True, None, None)

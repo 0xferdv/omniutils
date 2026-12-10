@@ -51,6 +51,24 @@ def test_escape_log_text_neutralizes_unicode_line_separators() -> None:
     assert "\\u2029" in text
 
 
+def test_escape_log_text_neutralizes_unicode_format_characters() -> None:
+    """双向控制与零宽字符会伪造显示顺序或隐藏内容，必须转义."""
+    codes = (0x202E, 0x200B, 0x2066, 0x2069)
+    hidden = "".join(chr(code) for code in codes)
+    text = escape_log_text(f"safe{hidden}evil")
+    for code in codes:
+        assert chr(code) not in text
+        assert f"\\u{code:04x}" in text
+
+
+def test_escape_log_text_escapes_non_bmp_format_characters() -> None:
+    """非 BMP 的格式化字符（U+E0001 语言标签）按八位十六进制转义."""
+    tag = chr(0xE0001)
+    text = escape_log_text(f"a{tag}b")
+    assert tag not in text
+    assert "\\U000e0001" in text
+
+
 @pytest.mark.parametrize(
     "safe_text",
     [
@@ -81,6 +99,13 @@ def test_redact_url_handles_relative_and_invalid_urls() -> None:
     invalid = redact_url("https://user:secret@[::1/path")
     assert "secret" not in invalid
     assert "user" not in invalid
+
+
+def test_redact_url_keeps_at_sign_in_path() -> None:
+    """path 里的 @（如 /users/@me）不是 userinfo，合法地址不能被误判为无效."""
+    assert redact_url("https://api.github.com/users/@me") == "https://api.github.com/users/@me"
+    assert redact_url("/users/@me") == "/users/@me"
+    assert redact_url("/users/@me?token=abc") == "/users/@me"
 
 
 def test_redact_url_hides_scheme_only_credentials() -> None:

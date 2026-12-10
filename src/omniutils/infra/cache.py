@@ -9,7 +9,8 @@
 只依赖标准库；`wraps.memoize` 在这之上实现装饰器语义，缓存本身不感知调用方.
 依赖方向：本模块不导入 `omniutils` 的其它层，`wraps` 与 `client` 可复用而不会形成环.
 关键取舍：读写共用一把 `Lock`，临界区只做字典操作与单调时钟读取；
-过期清扫按写入次数分摊，避免每次写入都扫描全表.
+过期清扫利用"TTL 固定时插入顺序即过期顺序"这一不变量，
+每次只处理真正过期的条目，锁内工作量与过期数量成正比，而不是与缓存规模成正比.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from collections import OrderedDict
 from threading import Lock
 from typing import Any, NamedTuple
 
+from omniutils.infra._fork import register_fork_reset
 from omniutils.utils.validation import require_int, require_number
 
 
@@ -50,6 +52,8 @@ class TTLCache:
 
     设计逻辑：用 `OrderedDict` 同时承载 LRU 顺序与哈希查找；
     读取命中的条目移到末尾，容量超限时从头部淘汰最久未使用项.
+    TTL 过期顺序另用一张按写入时刻插入的表记录（TTL 固定时插入顺序即过期顺序），
+    LRU 顺序与过期顺序互不干扰，清扫时只处理真正的过期条目.
     TTL 使用单调时钟，避免系统时间回拨导致条目提前或延后过期.
     所有状态由一把 `Lock` 保护，临界区短且不执行用户代码.
     """
@@ -82,6 +86,12 @@ class TTLCache:
         if ttl is not None:
             require_number(ttl, "ttl", minimum=0, exclusive_min=True)
         self._data: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
+        # 过期顺序表：key -> 与 `_data` 中相同的条目对象，按写入时刻插入.
+        # TTL 固定时过期时刻随写入时刻单调递增，因此插入顺序即过期顺序；
+        # 清扫只需要从头部检查，遇到未过期条目即可停止，锁内工作量与过期数量成正比.
+        # 值保存条目对象本身而不是时刻，是为了用对象身份判断"记录是否属于当前代际"
+        # （同一 key 被覆盖后旧记录可能尚未清扫，时钟精度不足时刻值可能相同）.
+        self._expiry: dict[Any, tuple[float, Any]] = {}
         self._maxsize = maxsize
         self._ttl = ttl
         self._lock = Lock()
@@ -90,6 +100,19 @@ class TTLCache:
         # 每 N 次写入做一次全量过期清扫：`maxsize=None` 时没有容量淘汰，
         # 只靠 get 删除被访问的 key 会让过期项永久占用内存.
         self._writes = 0
+        register_fork_reset(self)
+
+    def _reset_after_fork(self) -> None:
+        """fork 后在子进程里重建锁，继承的条目数据按写时复制保留.
+
+        Returns:
+            None: 无返回值.
+
+        设计逻辑：fork 瞬间父进程其它线程可能正持有 `self._lock`，
+        子进程继续使用会永久阻塞；数据本身没有跨进程共享的可变状态，
+        因此只替换锁即可，命中统计也按子进程自己的增量继续累计.
+        """
+        self._lock = Lock()
 
     def get(self, key: Any) -> tuple[bool, Any]:
         """取缓存.
@@ -119,6 +142,7 @@ class TTLCache:
                 expire_at, value = entry
                 if time.monotonic() >= expire_at:
                     del self._data[key]
+                    self._expiry.pop(key, None)
                     self._misses += 1
                     return False, None
             else:
@@ -132,8 +156,9 @@ class TTLCache:
         """写入缓存并按需淘汰最久未使用的条目.
 
         已存在的 key 会覆盖旧值并移到 LRU 末尾，不会重复占位.
-        每 64 次写入做一次全量过期清扫：`maxsize=None` 时没有容量淘汰，
+        每 64 次写入做一次增量过期清扫：`maxsize=None` 时没有容量淘汰，
         只靠 `get` 删除被访问的 key 会让过期项永久占用内存.
+        清扫只处理已经过期的条目，不扫描未过期部分，锁内工作量与缓存规模无关.
         清扫与容量淘汰都在锁内完成，写入返回时缓存已满足上限.
         设计逻辑：写入与淘汰在同一临界区内完成，
         返回时缓存一定不超过容量上限.
@@ -149,23 +174,42 @@ class TTLCache:
             TypeError: `key` 不可哈希.
         """
         with self._lock:
-            expire_at = math.inf if self._ttl is None else time.monotonic() + self._ttl
-            self._data[key] = (expire_at, value)
-            self._data.move_to_end(key)
-            if self._ttl is not None:
+            if self._ttl is None:
+                self._data[key] = (math.inf, value)
+            else:
+                entry = (time.monotonic() + self._ttl, value)
+                self._data[key] = entry
+                # 覆盖写入得到更晚的过期时刻：旧记录先移除再追加，保持插入顺序 = 过期顺序.
+                self._expiry.pop(key, None)
+                self._expiry[key] = entry
                 self._writes += 1
                 if self._writes % 64 == 0:
                     self._sweep_expired_locked()
+            self._data.move_to_end(key)
             if self._maxsize is not None:
                 while len(self._data) > self._maxsize:
-                    self._data.popitem(last=False)
+                    evicted, _ = self._data.popitem(last=False)
+                    if self._ttl is not None:
+                        self._expiry.pop(evicted, None)
 
     def _sweep_expired_locked(self) -> None:
-        """删除所有已过期条目，调用方必须已持有锁."""
+        """删除所有已过期条目，调用方必须已持有锁.
+
+        过期顺序表按写入时刻插入，TTL 固定时过期时刻单调不减，
+        因此头部未过期就意味着其余条目都未过期，可以立即停止.
+        每条记录只会被处理一次（清扫或按代际被覆盖），
+        整体摊还成本是每次写入 O(1)，不会出现"每 N 次写入全表扫描"的长临界区.
+        """
         now = time.monotonic()
-        expired = [key for key, (expire_at, _) in self._data.items() if expire_at <= now]
-        for key in expired:
-            del self._data[key]
+        while self._expiry:
+            key = next(iter(self._expiry))
+            entry = self._expiry[key]
+            if entry[0] > now:
+                break
+            del self._expiry[key]
+            # 只有当前代际仍在 `_data` 中时才删除值：同一 key 可能已被覆盖为新条目.
+            if self._data.get(key) is entry:
+                del self._data[key]
 
     def delete(self, key: Any) -> bool:
         """删除指定条目，不改变命中/未命中统计.
@@ -183,7 +227,10 @@ class TTLCache:
         与 `clear()` 一样只移除条目，保留容量与 TTL 配置.
         """
         with self._lock:
-            return self._data.pop(key, None) is not None
+            removed = self._data.pop(key, None) is not None
+            if removed and self._ttl is not None:
+                self._expiry.pop(key, None)
+            return removed
 
     def clear(self) -> None:
         """清空缓存（不清零命中/未命中统计）.
@@ -199,6 +246,7 @@ class TTLCache:
         """
         with self._lock:
             self._data.clear()
+            self._expiry.clear()
 
     def info(self) -> CacheInfo:
         """返回当前缓存统计.

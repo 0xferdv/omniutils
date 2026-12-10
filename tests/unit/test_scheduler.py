@@ -10,7 +10,8 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -153,6 +154,29 @@ def test_scheduler_interval_dispatches_after_fake_time_advance() -> None:
     scheduler.stop(timeout=2.0)
     assert calls == [1]
     assert scheduler.stats().completed == 1
+
+
+def test_scheduler_counts_late_trigger_as_misfire() -> None:
+    """调度迟到超过容差只触发一次，并累计 misfires 而不是补跑多个周期."""
+    monotonic = FakeClock()
+    wall = FakeClock()
+    calls = 0
+    called = threading.Event()
+
+    def job() -> None:
+        nonlocal calls
+        calls += 1
+        called.set()
+
+    scheduler = _make_scheduler(monotonic=monotonic, wall=wall)
+    scheduler.add("tick", Interval(0.5), job)
+    scheduler.start()
+    monotonic.advance(10.0)  # 错过 20 个周期
+    assert called.wait(2.0)
+    scheduler.stop(timeout=2.0)
+    stats = scheduler.stats()
+    assert calls == 1
+    assert stats.misfires == 1
 
 
 def test_scheduler_delay_runs_once() -> None:
@@ -519,8 +543,41 @@ def test_scheduler_rejects_duplicate_and_post_stop_add() -> None:
         scheduler.add("late", Delay(60.0), lambda: None)
 
 
+def test_scheduler_rejects_generator_task_function() -> None:
+    """生成器函数体在迭代前不会执行，注册期必须拒绝，不能静默空转."""
+    monotonic = FakeClock()
+    wall = FakeClock()
+
+    def gen_job() -> Iterator[None]:
+        yield None
+
+    scheduler = _make_scheduler(monotonic=monotonic, wall=wall)
+    with pytest.raises(TypeError, match="generator"):
+        scheduler.add("gen", Delay(1.0), gen_job)
+    assert scheduler.stats().queued == 0
+
+
+async def test_async_scheduler_rejects_generator_task_functions() -> None:
+    """异步调度器同样拒绝同步生成器与异步生成器任务."""
+    monotonic = FakeClock()
+    wall = FakeClock()
+
+    def gen_job() -> Iterator[None]:
+        yield None
+
+    async def async_gen_job() -> AsyncIterator[None]:
+        yield None
+
+    scheduler = _make_async_scheduler(monotonic=monotonic, wall=wall)
+    with pytest.raises(TypeError, match="generator"):
+        scheduler.add("gen", Delay(1.0), gen_job)
+    with pytest.raises(TypeError, match="generator"):
+        scheduler.add("agen", Delay(1.0), cast("Any", async_gen_job))
+    assert scheduler.stats().queued == 0
+
+
 class _FakeRdsClient:
-    """记录 `set` / `delete` 调用的假 Redis 客户端."""
+    """记录 `set` / `eval` 调用的假 Redis 客户端."""
 
     def __init__(self, set_result: bool = True) -> None:
         self.set_result = set_result
@@ -534,23 +591,60 @@ class _FakeRdsClient:
         expire: int | None = None,
         nx: bool = False,
         xx: bool = False,
+        retry: bool | None = None,
     ) -> bool:
-        self.calls.append(("set", key, value, expire, nx, xx))
+        self.calls.append(("set", key, value, expire, nx, xx, retry))
         return self.set_result
 
-    def delete(self, *keys: Any) -> int:
-        self.calls.append(("delete", keys))
-        return len(keys)
+    def eval(self, script: Any, numkeys: int, *args: Any, retry: bool | None = None) -> int:
+        self.calls.append(("eval", script, numkeys, args, retry))
+        return 1
 
 
-def test_redis_task_guard_uses_set_nx_ex_and_delete() -> None:
-    """Redis 守卫用 SET NX EX 获取、用 DEL 释放."""
+def test_redis_task_guard_uses_set_nx_ex_and_compare_delete() -> None:
+    """Redis 守卫用 SET NX EX 获取、用 Lua compare-and-delete 释放."""
     client = _FakeRdsClient()
     guard = RedisTaskGuard(cast("Any", client), ttl=30, key_prefix="p:")
     assert guard.acquire("job") is True
-    assert client.calls[0] == ("set", "p:job", "1", 30, True, False)
+    kind, key, token, expire, nx, xx, retry = client.calls[0]
+    assert (kind, key, expire, nx, xx, retry) == ("set", "p:job", 30, True, False, False)
+    assert isinstance(token, str) and token
     guard.release("job")
-    assert client.calls[1] == ("delete", ("p:job",))
+    kind, script, numkeys, args, retry = client.calls[1]
+    assert kind == "eval" and numkeys == 1
+    assert args == ("p:job", token)
+    assert retry is False
+    assert "redis.call('GET', KEYS[1])" in script
+
+
+def test_redis_task_guard_release_without_acquire_keeps_foreign_lease() -> None:
+    """没有本地所有权时 release 不删除键，避免误删其他实例的租约."""
+    client = _FakeRdsClient()
+    guard = RedisTaskGuard(cast("Any", client), key_prefix="p:")
+    guard.release("job")
+    assert client.calls == []
+
+
+def test_redis_task_guard_late_release_keeps_new_holder_lease() -> None:
+    """旧租约过期后重新获取：释放按获取顺序配对 token，迟到释放不会删掉新租约."""
+    client = _FakeRdsClient()
+    guard = RedisTaskGuard(cast("Any", client), key_prefix="p:")
+    assert guard.acquire("job") is True
+    first_token = client.calls[-1][2]
+    assert guard.acquire("job") is True
+    second_token = client.calls[-1][2]
+    assert first_token != second_token
+    guard.release("job")
+    # 第一次释放携带旧 token：服务端键值是 second_token，比较删除保持无操作.
+    assert client.calls[-1][3] == ("p:job", first_token)
+    guard.release("job")
+    assert client.calls[-1][3] == ("p:job", second_token)
+
+
+def test_redis_task_guard_requires_atomic_eval_client() -> None:
+    """缺少原子 eval 的客户端在构造期拒绝，避免退化成无条件 DEL 释放."""
+    with pytest.raises(ClientConfigError):
+        RedisTaskGuard(cast("Any", object()))
 
 
 def test_redis_task_guard_returns_false_when_lease_held() -> None:
@@ -835,6 +929,40 @@ async def test_async_scheduler_interval_dispatches() -> None:
     assert scheduler.stats().completed == 1
 
 
+async def test_async_scheduler_counts_late_trigger_as_misfire() -> None:
+    """异步调度迟到超过容差只触发一次，并累计 misfires."""
+    monotonic = FakeClock()
+    wall = FakeClock()
+    calls = 0
+    called = asyncio.Event()
+
+    async def job() -> None:
+        nonlocal calls
+        calls += 1
+        called.set()
+
+    scheduler = _make_async_scheduler(monotonic=monotonic, wall=wall)
+    scheduler.add("tick", Interval(0.5), job)
+    scheduler.start()
+    monotonic.advance(10.0)
+    await asyncio.wait_for(called.wait(), 2.0)
+    await _wait_until_async(lambda: scheduler.stats().misfires == 1)
+    await scheduler.stop(timeout=2.0)
+    assert calls == 1
+
+
+async def test_async_scheduler_releases_dedicated_plan_executor() -> None:
+    """表达式计算使用专属执行器，stop() 后释放，避免与业务线程池争用."""
+    monotonic = FakeClock()
+    wall = FakeClock()
+
+    scheduler = _make_async_scheduler(monotonic=monotonic, wall=wall)
+    scheduler.start()
+    assert isinstance(scheduler._plan_executor, ThreadPoolExecutor)
+    await scheduler.stop(timeout=2.0)
+    assert scheduler._plan_executor is None
+
+
 async def test_async_scheduler_delay_runs_once() -> None:
     """异步一次性延时只执行一次."""
     monotonic = FakeClock()
@@ -1040,6 +1168,55 @@ async def test_async_scheduler_stop_timeout_marks_stuck() -> None:
     gate.set()
     await scheduler.stop(timeout=2.0)
     assert scheduler.stats().stuck == 0
+
+
+class _BlockingSchedule:
+    """注册期正常返回，之后的 next_after 阻塞到放行，用于制造调度循环卡死."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.planning = threading.Event()
+        self.release = threading.Event()
+
+    def next_after(self, now: float) -> float:
+        self.calls += 1
+        if self.calls > 1:
+            self.planning.set()
+            self.release.wait(10.0)
+        return now + 60.0
+
+
+async def test_async_scheduler_stop_after_cancelled_loop_task_is_idempotent() -> None:
+    """stop 超时取消调度循环后, 再次 stop 不能把 CancelledError 抛给调用方."""
+    monotonic = FakeClock()
+    wall = FakeClock()
+    schedule = _BlockingSchedule()
+    scheduler = _make_async_scheduler(monotonic=monotonic, wall=wall)
+    scheduler.add("slow", cast("Any", schedule), lambda: None)
+    scheduler.start()
+    try:
+        monotonic.advance(60.0)
+        await asyncio.wait_for(asyncio.to_thread(schedule.planning.wait), 2.0)
+        await scheduler.stop(timeout=0.05)
+        await scheduler.stop(timeout=0.05)
+    finally:
+        schedule.release.set()
+
+
+async def test_async_scheduler_stop_tolerates_externally_cancelled_loop_task() -> None:
+    """调度任务被外部取消(如事件循环关停)后, stop 仍然正常返回."""
+    monotonic = FakeClock()
+    wall = FakeClock()
+    scheduler = _make_async_scheduler(monotonic=monotonic, wall=wall)
+    scheduler.add("noop", Interval(60.0), lambda: None)
+    scheduler.start()
+    loop_task = scheduler._loop_task
+    assert loop_task is not None
+    loop_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await loop_task
+    await scheduler.stop(timeout=0.05)
+    await scheduler.stop(timeout=0.05)
 
 
 async def test_async_scheduler_awaits_async_on_error() -> None:
